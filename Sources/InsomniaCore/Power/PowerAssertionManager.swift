@@ -142,6 +142,11 @@ public final class PowerAssertionManager {
     /// (timer, app quit, schedule, IPC, menu), so the SleepEnforcer can sweep immediately.
     @ObservationIgnored public var onDecaffeinated: (() -> Void)?
 
+    /// Called at the end of every successful caffeinate path (indefinite, timed, app-watch), the
+    /// counterpart of `onDecaffeinated`, so the lock-screen policy can pick the right assertion type
+    /// when caffeination starts while the Mac is already locked.
+    @ObservationIgnored public var onCaffeinated: (() -> Void)?
+
     /// The provider used to create and release IOKit assertions.
     /// Injected for testability — defaults to real IOKit calls.
     private let provider: PowerAssertionProviding
@@ -176,6 +181,7 @@ public final class PowerAssertionManager {
         assertionID = id
         currentAssertionType = type
         state = .caffeinatedIndefinitely
+        onCaffeinated?()
     }
 
     /// Starts timed caffeination for a specific duration.
@@ -217,6 +223,8 @@ public final class PowerAssertionManager {
         state = .caffeinatedUntil(date)
         // Schedule a timer to auto-decaffeinate when the time expires
         scheduleExpiryTimer(for: date)
+        // A date already in the past decaffeinates inside the call above; nothing to announce then
+        if state.isActive { onCaffeinated?() }
     }
 
     /// Toggles between caffeinated and decaffeinated states.
@@ -280,6 +288,27 @@ public final class PowerAssertionManager {
             bundleIdentifier: bundleIdentifier,
             appName: appName
         )
+        onCaffeinated?()
+    }
+
+    /// Swaps the active assertion for one of another type without ending caffeination.
+    ///
+    /// The new assertion is created before the old one is released, so the Mac is never unprotected
+    /// in between. `state` and any expiry timer are left alone, and `onDecaffeinated` does not fire:
+    /// to every observer, caffeination simply continues. A no-op when decaffeinated or already of that type.
+    ///
+    /// - Parameter type: The assertion type to hold from now on.
+    /// - Throws: If the new assertion can't be created (the old one stays in place), or the old one can't be released
+    ///   (the new one is already in place, so only the stale assertion leaks).
+    public func switchAssertionType(to type: PowerAssertionType) throws {
+        guard state.isActive, let oldID = assertionID, currentAssertionType != type else { return }
+        let newID = try provider.createAssertion(
+            type: type.iokitAssertionType,
+            reason: "Insomnia: \(type.displayDescription)"
+        )
+        assertionID = newID
+        currentAssertionType = type
+        try provider.releaseAssertion(oldID)
     }
 
     // MARK: - Private Helpers

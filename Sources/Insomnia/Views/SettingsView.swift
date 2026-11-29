@@ -10,7 +10,7 @@ import InsomniaCore
 /// The settings window content, presented via the SwiftUI `Settings` scene.
 ///
 /// Organized into two sections:
-/// - **General**: Launch at login, only-Insomnia-keeps-awake enforcement
+/// - **General**: Launch at login, only-Insomnia-keeps-awake enforcement, display sleep on lock
 /// - **Appearance**: Icon style, visibility, and remaining time display
 struct SettingsView: View {
     // MARK: - Dependencies
@@ -29,7 +29,7 @@ struct SettingsView: View {
             appearanceSection
         }
         .formStyle(.grouped)
-        .frame(width: 450, height: 360)
+        .frame(width: 450, height: 420)
     }
 
     // MARK: - General Section
@@ -44,6 +44,14 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Toggle("Only Insomnia keeps my Mac awake", isOn: $viewModel.onlyInsomniaKeepsAwake)
                 Text("When decaffeinated, ends other apps' caffeinate and lets the Mac sleep when idle.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Display-sleep toggle; the display assertion would otherwise keep the lock screen lit
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Let the display turn off when locked", isOn: $viewModel.letDisplaySleepWhenLocked)
+                Text("While caffeinated and locked, the display can turn off. Your Mac still stays awake.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
