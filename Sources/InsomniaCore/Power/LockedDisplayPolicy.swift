@@ -78,7 +78,7 @@ public enum DisplaySleepError: Error, LocalizedError {
 }
 
 /// Thread-safe scratch space shared between the pipe reader, the exit handler and the timeout.
-private final class PmsetRunState: @unchecked Sendable {
+final class PmsetRunState: @unchecked Sendable {
     private let lock = NSLock()
     private var stderrData = Data()
     private var timedOutFlag = false
@@ -87,10 +87,22 @@ private final class PmsetRunState: @unchecked Sendable {
 
     func append(_ data: Data) {
         lock.lock(); defer { lock.unlock() }
+        appendLocked(data)
+    }
+
+    /// Reads and appends under one lock hold. The pipe reader and the exit handler both go through this,
+    /// so bytes the reader has taken from the pipe can't still be in flight when the exit handler finishes.
+    func consume(_ read: () -> Data?) {
+        lock.lock(); defer { lock.unlock() }
+        if let data = read() { appendLocked(data) }
+    }
+
+    private func appendLocked(_ data: Data) {
         let room = Self.stderrCap - stderrData.count
         if room > 0 { stderrData.append(data.prefix(room)) }
     }
 
+    /// Everything kept so far, trimmed.
     var stderrText: String {
         lock.lock(); defer { lock.unlock() }
         return String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -140,14 +152,17 @@ public final class PmsetDisplaySleeper: DisplaySleeping {
         let runState = PmsetRunState()
         let reading = pipe.fileHandleForReading
         reading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil } else { runState.append(data) }
+            runState.consume {
+                let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return nil }
+                return data
+            }
         }
         let token = UUID()
         process.terminationHandler = { [weak self] finished in
             // Runs on a background queue: collect what is left in the pipe here, not on the main actor.
             reading.readabilityHandler = nil
-            if let rest = try? reading.readToEnd() { runState.append(rest) }
+            runState.consume { try? reading.readToEnd() }
             let status = finished.terminationStatus
             Task { @MainActor in
                 self?.finish(token: token, status: status, runState: runState)
@@ -314,11 +329,16 @@ public final class LockedDisplayPolicy {
     private var isStarted = false
     /// Repeating sweep while the policy is relaxing.
     private var tickTimer: Timer?
+    /// Repeating check that runs whenever caffeinated with the setting on, locked or not: it re-reads the lock
+    /// state and retries a swap that failed. The sweep timers can't do this, as they only run while locked.
+    private var reconcileTimer: Timer?
     /// One-shot at the screen-saver delay so the display sleeps on time, not up to a tick late.
     private var delayTimer: Timer?
 
     /// Seconds between sweeps while locked.
     public nonisolated static let tickInterval: TimeInterval = 30
+    /// Seconds between lock-state and assertion-type reconciles.
+    public nonisolated static let reconcileInterval: TimeInterval = 30
 
     // MARK: - Initialization
 
@@ -371,6 +391,7 @@ public final class LockedDisplayPolicy {
         if let locked = lockReader.isScreenLocked(), locked != isLocked {
             setLocked(locked)
         }
+        syncReconcileTimer()
     }
 
     /// Stops observing and invalidates queued work. Safe to call repeatedly. Does not restore the assertion:
@@ -383,6 +404,7 @@ public final class LockedDisplayPolicy {
         powerManager.onCaffeinated = nil
         configuration.onLetDisplaySleepWhenLockedChanged = nil
         stopSweeping()
+        stopReconciling()
     }
 
     /// Re-applies the policy to the current caffeination state. The app calls this when caffeination ends,
@@ -427,6 +449,7 @@ public final class LockedDisplayPolicy {
     /// Swaps the held assertion to whatever the policy wants now. A no-op when it already matches.
     func apply() {
         syncSweeping()
+        syncReconcileTimer()
         guard let requested = powerManager.requestedAssertionType, let desired = Self.desiredType(
             isLocked: isLocked, isCaffeinated: powerManager.state.isActive,
             settingEnabled: configuration.letDisplaySleepWhenLocked, preferred: requested
@@ -465,6 +488,39 @@ public final class LockedDisplayPolicy {
         } else {
             stopSweeping()
         }
+    }
+
+    /// Whether the reconcile timer is running (exposed for tests).
+    var isReconciling: Bool { reconcileTimer != nil }
+
+    /// Runs the reconcile timer exactly while caffeinated with the setting on, whatever the last-seen lock state.
+    private func syncReconcileTimer() {
+        let wanted = isStarted && powerManager.state.isActive && configuration.letDisplaySleepWhenLocked
+        guard wanted else {
+            stopReconciling()
+            return
+        }
+        guard reconcileTimer == nil else { return }
+        let generation = runGeneration
+        reconcileTimer = Timer.scheduledTimer(withTimeInterval: Self.reconcileInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.runGeneration == generation, self.reconcileTimer != nil else { return }
+                self.reconcileTick()
+            }
+        }
+    }
+
+    private func stopReconciling() {
+        reconcileTimer?.invalidate()
+        reconcileTimer = nil
+    }
+
+    /// One reconcile: adopt the system's lock state, then retry any swap that hasn't landed. Process
+    /// termination and display sleep stay in the sweep, which only runs while relaxing.
+    func reconcileTick() {
+        powerManager.retryPendingReleases()
+        reconcileLockState()
+        apply()
     }
 
     /// Cancels both timers.

@@ -287,6 +287,55 @@ final class LockedDisplayPolicyFlowTests: XCTestCase {
         XCTAssertFalse(policy.isSweeping)
     }
 
+    func testFailedSwapOnLockIsRetriedByReconcileTick() throws {
+        try power.caffeinate()
+        provider.shouldFailCreate = true
+        policy.setLocked(true)
+        XCTAssertEqual(power.currentAssertionType, display)
+        provider.shouldFailCreate = false
+        policy.reconcileTick()
+        XCTAssertEqual(power.currentAssertionType, system)
+    }
+
+    func testFailedSwapBackOnUnlockIsRetried() throws {
+        try power.caffeinate()
+        policy.setLocked(true)
+        XCTAssertEqual(power.currentAssertionType, system)
+        provider.shouldFailCreate = true
+        policy.setLocked(false)
+        XCTAssertEqual(power.currentAssertionType, system)
+        // The sweep timers are gone after unlock; the reconcile timer is what keeps trying.
+        XCTAssertFalse(policy.isSweeping)
+        XCTAssertTrue(policy.isReconciling)
+        provider.shouldFailCreate = false
+        policy.reconcileTick()
+        XCTAssertEqual(power.currentAssertionType, display)
+    }
+
+    func testMissedLockNotificationIsPickedUpByReconcileTick() throws {
+        try power.caffeinate()
+        XCTAssertEqual(power.currentAssertionType, display)
+        lockReader.locked = true
+        policy.reconcileTick()
+        XCTAssertEqual(power.currentAssertionType, system)
+        XCTAssertTrue(policy.isSweeping)
+    }
+
+    func testReconcileTimerRunsOnlyWhileCaffeinatedWithSettingOn() async throws {
+        XCTAssertFalse(policy.isReconciling)
+        try power.caffeinate()
+        policy.refresh()
+        XCTAssertTrue(policy.isReconciling)
+        config.letDisplaySleepWhenLocked = false
+        await settle()
+        XCTAssertFalse(policy.isReconciling)
+        config.letDisplaySleepWhenLocked = true
+        await settle()
+        XCTAssertTrue(policy.isReconciling)
+        policy.stop()
+        XCTAssertFalse(policy.isReconciling)
+    }
+
     func testStaleDisplaySleepResultIsIgnored() throws {
         reader.assertions = [held(50, "Safari", displayType)]
         sleeper.deferred = true
@@ -577,6 +626,30 @@ final class PmsetOutcomeTests: XCTestCase {
 
     func testTimeoutIsFailureEvenWithZeroStatus() {
         XCTAssertTrue(isFailure(PmsetDisplaySleeper.outcome(status: 0, stderr: "", timedOut: true)))
+    }
+}
+
+// MARK: - Stderr Accumulator
+
+final class PmsetRunStateTests: XCTestCase {
+    func testConcurrentConsumesKeepEveryByteUpToTheCap() {
+        let state = PmsetRunState()
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            for _ in 0..<10 { state.consume { Data("x".utf8) } }
+        }
+        XCTAssertEqual(state.stderrText.count, 80)
+    }
+
+    func testOutputBeyondTheCapIsDropped() {
+        let state = PmsetRunState()
+        state.append(Data(repeating: UInt8(ascii: "a"), count: PmsetRunState.stderrCap * 2))
+        XCTAssertEqual(state.stderrText.count, PmsetRunState.stderrCap)
+    }
+
+    func testNilReadAppendsNothing() {
+        let state = PmsetRunState()
+        state.consume { nil }
+        XCTAssertEqual(state.stderrText, "")
     }
 }
 

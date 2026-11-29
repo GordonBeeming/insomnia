@@ -144,6 +144,15 @@ public final class PowerAssertionManager {
     /// How many failed releases are still waiting for a retry (exposed for tests).
     public var pendingReleaseCount: Int { pendingReleaseIDs.count }
 
+    /// Retries failed releases on its own, so a leaked assertion is cleaned up even when nothing else
+    /// (the lock-screen policy, a new caffeinate) ever calls in again.
+    @ObservationIgnored private var releaseRetryTimer: Timer?
+    /// Delay before the next retry; doubles after each failed round up to `maxReleaseRetryDelay`.
+    @ObservationIgnored private var releaseRetryDelay: TimeInterval
+    @ObservationIgnored private let initialReleaseRetryDelay: TimeInterval
+    /// Upper bound for the retry backoff, in seconds.
+    static let maxReleaseRetryDelay: TimeInterval = 300
+
     @ObservationIgnored private let logger = Logger(subsystem: BuildEnvironment.bundleIdentifier, category: "PowerAssertionManager")
 
     /// The IOKit assertion ID for the currently active assertion.
@@ -172,9 +181,12 @@ public final class PowerAssertionManager {
     /// Creates a power assertion manager with the given provider.
     ///
     /// - Parameter provider: The assertion provider to use. Defaults to the real IOKit provider.
-    public init(provider: PowerAssertionProviding = IOKitPowerAssertionProvider.shared) {
+    /// - Parameter releaseRetryDelay: First delay before retrying a failed release; tests shorten it.
+    public init(provider: PowerAssertionProviding = IOKitPowerAssertionProvider.shared, releaseRetryDelay: TimeInterval = 30) {
         // Store the provider for creating/releasing assertions
         self.provider = provider
+        self.initialReleaseRetryDelay = releaseRetryDelay
+        self.releaseRetryDelay = releaseRetryDelay
     }
 
     // MARK: - Caffeination Methods
@@ -274,6 +286,8 @@ public final class PowerAssertionManager {
         state = .decaffeinated
         currentAssertionType = nil
         requestedAssertionType = nil
+        // Leaked assertions from earlier swaps are retried now and, if still stuck, by the retry timer
+        retryPendingReleases()
         // Notify last so listeners see the final decaffeinated state
         onDecaffeinated?()
     }
@@ -347,6 +361,29 @@ public final class PowerAssertionManager {
                 logger.error("Retry to release assertion \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+        syncReleaseRetryTimer()
+    }
+
+    /// Arms the backoff retry timer while releases are pending, and disarms it (resetting the backoff) once none are.
+    private func syncReleaseRetryTimer() {
+        guard !pendingReleaseIDs.isEmpty else {
+            releaseRetryTimer?.invalidate()
+            releaseRetryTimer = nil
+            releaseRetryDelay = initialReleaseRetryDelay
+            return
+        }
+        guard releaseRetryTimer == nil else { return }
+        let delay = releaseRetryDelay
+        // Doubling per armed round gives the backoff; a manual retry that clears the set resets it.
+        releaseRetryDelay = min(delay * 2, max(Self.maxReleaseRetryDelay, initialReleaseRetryDelay))
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.releaseRetryTimer = nil
+            self.retryPendingReleases()
+        }
+        // The main run loop, whichever thread decaffeinate() was called from (IPC, timer, menu).
+        RunLoop.main.add(timer, forMode: .common)
+        releaseRetryTimer = timer
     }
 
     // MARK: - Private Helpers
