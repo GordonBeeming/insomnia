@@ -6,6 +6,7 @@
 
 import Foundation
 import IOKit.pwr_mgt
+import os
 
 // MARK: - Power Assertion Provider Protocol
 
@@ -127,8 +128,23 @@ public final class PowerAssertionManager {
     /// Observed by the UI to update display and menu bar status.
     public private(set) var state: PowerState = .decaffeinated
 
-    /// The type of assertion currently active, if any.
+    /// The type of assertion currently held, if any. May differ from `requestedAssertionType` while
+    /// the lock-screen policy has swapped a display assertion for a system-only one.
     public private(set) var currentAssertionType: PowerAssertionType?
+
+    /// The type the caller asked for in the latest caffeinate call, nil while decaffeinated.
+    /// The lock-screen policy restores this on unlock, so a schedule that asked for system-only
+    /// sleep prevention never ends up holding the display awake.
+    public private(set) var requestedAssertionType: PowerAssertionType?
+
+    /// Assertions whose release failed. They are still held by the system, so they stay tracked and
+    /// are retried; forgetting one would leak it until Insomnia exits.
+    private var pendingReleaseIDs: Set<UInt32> = []
+
+    /// How many failed releases are still waiting for a retry (exposed for tests).
+    public var pendingReleaseCount: Int { pendingReleaseIDs.count }
+
+    @ObservationIgnored private let logger = Logger(subsystem: BuildEnvironment.bundleIdentifier, category: "PowerAssertionManager")
 
     /// The IOKit assertion ID for the currently active assertion.
     /// Used to release the assertion when decaffeinating.
@@ -180,6 +196,7 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedIndefinitely
         onCaffeinated?()
     }
@@ -220,6 +237,7 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedUntil(date)
         // Schedule a timer to auto-decaffeinate when the time expires
         scheduleExpiryTimer(for: date)
@@ -255,6 +273,7 @@ public final class PowerAssertionManager {
         // Reset state to decaffeinated
         state = .decaffeinated
         currentAssertionType = nil
+        requestedAssertionType = nil
         // Notify last so listeners see the final decaffeinated state
         onDecaffeinated?()
     }
@@ -284,6 +303,7 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedWhileRunning(
             bundleIdentifier: bundleIdentifier,
             appName: appName
@@ -298,8 +318,8 @@ public final class PowerAssertionManager {
     /// to every observer, caffeination simply continues. A no-op when decaffeinated or already of that type.
     ///
     /// - Parameter type: The assertion type to hold from now on.
-    /// - Throws: If the new assertion can't be created (the old one stays in place), or the old one can't be released
-    ///   (the new one is already in place, so only the stale assertion leaks).
+    /// - Throws: If the new assertion can't be created (the old one stays in place). A failed release of the
+    ///   old one doesn't throw: the swap itself succeeded, and the old ID is kept for retry.
     public func switchAssertionType(to type: PowerAssertionType) throws {
         guard state.isActive, let oldID = assertionID, currentAssertionType != type else { return }
         let newID = try provider.createAssertion(
@@ -308,7 +328,25 @@ public final class PowerAssertionManager {
         )
         assertionID = newID
         currentAssertionType = type
-        try provider.releaseAssertion(oldID)
+        do {
+            try provider.releaseAssertion(oldID)
+        } catch {
+            pendingReleaseIDs.insert(oldID)
+            logger.error("Could not release replaced assertion \(oldID, privacy: .public), will retry: \(error.localizedDescription, privacy: .public)")
+        }
+        retryPendingReleases()
+    }
+
+    /// Retries every release that failed earlier, logging each failure and keeping the ones that still fail.
+    public func retryPendingReleases() {
+        for id in pendingReleaseIDs {
+            do {
+                try provider.releaseAssertion(id)
+                pendingReleaseIDs.remove(id)
+            } catch {
+                logger.error("Retry to release assertion \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     // MARK: - Private Helpers
@@ -321,6 +359,8 @@ public final class PowerAssertionManager {
         // Cancel any pending expiry timer
         expiryTimer?.invalidate()
         expiryTimer = nil
+        // Earlier failed releases are retried whenever the current assertion changes hands
+        retryPendingReleases()
         // Release the IOKit assertion if we have one
         if let id = assertionID {
             try provider.releaseAssertion(id)

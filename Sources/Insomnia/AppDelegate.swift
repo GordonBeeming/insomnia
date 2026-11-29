@@ -70,7 +70,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Sweep right after every way of decaffeinating, then every 30 s
         scheduler.powerManager.onDecaffeinated = { [weak self] in
             // decaffeinate() can come from the IPC thread; the enforcer lives on the main actor
-            Task { @MainActor in self?.sleepEnforcer.enforceNow() }
+            Task { @MainActor in
+                self?.sleepEnforcer.enforceNow()
+                // Ends the lock-screen sweep timers when caffeination ends while locked
+                self?.lockedDisplayPolicy.refresh()
+            }
         }
         configuration.onEnforcementEnabled = { [weak self] in
             Task { @MainActor in self?.sleepEnforcer.enforceNow() }

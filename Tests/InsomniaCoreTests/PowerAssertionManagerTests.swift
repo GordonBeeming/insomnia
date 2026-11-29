@@ -32,6 +32,9 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     /// Set of currently active assertion IDs.
     var activeAssertions: Set<UInt32> = []
 
+    /// Every provider call in order, as "create" or "release".
+    var calls: [String] = []
+
     /// Whether the next createAssertion call should throw an error.
     var shouldFailCreate = false
 
@@ -42,6 +45,7 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     func createAssertion(type: String, reason: String) throws -> UInt32 {
         // Increment call counter for test verification
         createCallCount += 1
+        calls.append("create")
         lastAssertionType = type
         lastReason = reason
         // Simulate failure if configured
@@ -59,6 +63,7 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     func releaseAssertion(_ assertionID: UInt32) throws {
         // Increment call counter for test verification
         releaseCallCount += 1
+        calls.append("release")
         // Simulate failure if configured
         if shouldFailRelease {
             throw PowerAssertionError.releaseFailed(ioReturn: -1)

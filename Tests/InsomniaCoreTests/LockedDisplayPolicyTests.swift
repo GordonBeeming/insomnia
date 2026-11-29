@@ -16,14 +16,29 @@ final class MockDelayReader: ScreenSaverDelayReading {
     func delaySeconds() -> TimeInterval? { delay }
 }
 
-/// Counts display-sleep requests; never touches IOKit.
+/// Counts display-sleep requests; never touches IOKit. Completes at once unless `deferred` is set,
+/// in which case the test finishes each request itself.
+@MainActor
 final class MockDisplaySleeper: DisplaySleeping {
     var count = 0
+    var requests = 0
     var error: Error?
-    func sleepDisplay() throws {
-        if let error { throw error }
+    var deferred = false
+    var pending: [@MainActor (Result<Void, Error>) -> Void] = []
+
+    func requestSleep(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        requests += 1
+        if deferred { pending.append(completion); return }
+        if let error { completion(.failure(error)); return }
         count += 1
+        completion(.success(()))
     }
+}
+
+/// Fixed lock state; nil means unreadable.
+final class MockLockReader: ScreenLockStateReading, @unchecked Sendable {
+    var locked: Bool?
+    func isScreenLocked() -> Bool? { locked }
 }
 
 private func ident(_ pid: Int32) -> ProcessIdentity {
@@ -126,6 +141,7 @@ final class LockedDisplayPolicyFlowTests: XCTestCase {
     private var delayReader: MockDelayReader!
     private var sleeper: MockDisplaySleeper!
     private var clock: MockClock!
+    private var lockReader: MockLockReader!
 
     override func setUp() {
         super.setUp()
@@ -137,10 +153,11 @@ final class LockedDisplayPolicyFlowTests: XCTestCase {
         delayReader = MockDelayReader()
         sleeper = MockDisplaySleeper()
         clock = MockClock()
+        lockReader = MockLockReader()
         let clock = clock!
         policy = LockedDisplayPolicy(
             powerManager: power, configuration: config, notificationCenter: NotificationCenter(),
-            processes: processes, reader: reader, delayReader: delayReader, displaySleeper: sleeper,
+            processes: processes, reader: reader, delayReader: delayReader, displaySleeper: sleeper, lockReader: lockReader,
             monotonicNow: { clock.seconds }
         )
         policy.start()
@@ -208,6 +225,118 @@ final class LockedDisplayPolicyFlowTests: XCTestCase {
     func testLockWhileDecaffeinatedDoesNothing() {
         policy.setLocked(true)
         XCTAssertEqual(provider.createCallCount, 0)
+    }
+
+    func testStartingWhileAlreadyLockedGetsSystemOnly() async throws {
+        let provider2 = MockPowerAssertionProvider()
+        let power2 = PowerAssertionManager(provider: provider2)
+        let locked = MockLockReader()
+        locked.locked = true
+        let policy2 = LockedDisplayPolicy(
+            powerManager: power2, configuration: config, notificationCenter: NotificationCenter(),
+            processes: processes, reader: reader, delayReader: delayReader, displaySleeper: sleeper, lockReader: locked
+        )
+        policy2.start()
+        defer { policy2.stop() }
+        try power2.caffeinate()
+        await settle()
+        XCTAssertEqual(power2.currentAssertionType, system)
+    }
+
+    func testSystemOnlySessionIsNeverSwitchedToDisplayOnUnlock() async throws {
+        try power.caffeinate(type: system)
+        policy.setLocked(true)
+        XCTAssertEqual(power.currentAssertionType, system)
+        policy.setLocked(false)
+        XCTAssertEqual(power.currentAssertionType, system)
+        XCTAssertEqual(provider.createCallCount, 1)
+    }
+
+    func testUnlockRestoresRequestedTypeNotConfiguredPreference() throws {
+        try power.caffeinate(type: display)
+        policy.setLocked(true)
+        policy.setLocked(false)
+        XCTAssertEqual(power.currentAssertionType, display)
+        XCTAssertEqual(power.requestedAssertionType, display)
+    }
+
+    func testDecaffeinatingWhileLockedCancelsTimers() async throws {
+        power.onDecaffeinated = { [policy] in
+            Task { @MainActor in policy?.refresh() }
+        }
+        try power.caffeinate()
+        policy.setLocked(true)
+        XCTAssertTrue(policy.isSweeping)
+        try power.decaffeinate()
+        await settle()
+        XCTAssertFalse(policy.isSweeping)
+    }
+
+    func testTickAdoptsLockStateReportedBySystemBeforeActing() throws {
+        reader.assertions = [held(11, "caffeinate", displayType)]
+        processes.pids = [ident(11)]
+        try power.caffeinate()
+        policy.setLocked(true)
+        XCTAssertEqual(processes.terminated, [11])
+        // The unlock notification was dropped; the system says unlocked.
+        lockReader.locked = false
+        processes.terminated = []
+        policy.tick()
+        XCTAssertEqual(power.currentAssertionType, display)
+        XCTAssertTrue(processes.terminated.isEmpty)
+        XCTAssertFalse(policy.isSweeping)
+    }
+
+    func testStaleDisplaySleepResultIsIgnored() throws {
+        reader.assertions = [held(50, "Safari", displayType)]
+        sleeper.deferred = true
+        try power.caffeinate()
+        policy.setLocked(true)
+        clock.seconds += 301
+        policy.tick()
+        XCTAssertEqual(sleeper.requests, 1)
+        // Unlock and relock before the first request reports back.
+        policy.setLocked(false)
+        policy.setLocked(true)
+        let stale = try XCTUnwrap(sleeper.pending.first)
+        stale(.success(()))
+        // The old success must not count as this lock's display sleep.
+        sleeper.deferred = false
+        clock.seconds += 301
+        policy.tick()
+        XCTAssertEqual(sleeper.count, 1)
+    }
+
+    func testFailedFreshReadDefersDisplaySleep() throws {
+        reader.assertions = [held(50, "Safari", displayType)]
+        try power.caffeinate()
+        policy.setLocked(true)
+        clock.seconds += 301
+        class FlakyReader: ForeignAssertionReading, @unchecked Sendable {
+            var reads = 0
+            let rows: [ForeignAssertion]
+            init(_ rows: [ForeignAssertion]) { self.rows = rows }
+            func readAssertions() throws -> [ForeignAssertion] {
+                reads += 1
+                if reads > 1 { throw DisplaySleepError.timedOut }
+                return rows
+            }
+        }
+        let flaky = FlakyReader(reader.assertions)
+        let policy2 = LockedDisplayPolicy(
+            powerManager: power, configuration: config, notificationCenter: NotificationCenter(),
+            processes: processes, reader: flaky, delayReader: delayReader, displaySleeper: sleeper,
+            lockReader: lockReader, monotonicNow: { [clock] in clock!.seconds }
+        )
+        policy2.start()
+        defer { policy2.stop() }
+        policy2.setLocked(true)
+        clock.seconds += 301
+        // The sweep's first read passes, the re-read before sleeping fails: nothing is requested.
+        flaky.reads = 0
+        policy2.tick()
+        XCTAssertEqual(flaky.reads, 2)
+        XCTAssertEqual(sleeper.requests, 0)
     }
 
     // MARK: Sweep flow
@@ -322,6 +451,44 @@ final class SwitchAssertionTypeTests: XCTestCase {
         XCTAssertEqual(provider.releaseCallCount, 1)
     }
 
+    func testSwitchCreatesBeforeItReleases() throws {
+        try power.caffeinate()
+        provider.calls = []
+        try power.switchAssertionType(to: system)
+        XCTAssertEqual(provider.calls, ["create", "release"])
+    }
+
+    func testRecoversAfterReleaseFailure() throws {
+        try power.caffeinate()
+        let old = try XCTUnwrap(provider.activeAssertions.first)
+        provider.shouldFailRelease = true
+        XCTAssertNoThrow(try power.switchAssertionType(to: system))
+        XCTAssertEqual(power.pendingReleaseCount, 1)
+        XCTAssertTrue(provider.activeAssertions.contains(old))
+        provider.shouldFailRelease = false
+        power.retryPendingReleases()
+        XCTAssertEqual(power.pendingReleaseCount, 0)
+        XCTAssertEqual(provider.activeAssertions.count, 1)
+        XCTAssertFalse(provider.activeAssertions.contains(old))
+    }
+
+    func testDecaffeinateAlsoRetriesFailedRelease() throws {
+        try power.caffeinate()
+        provider.shouldFailRelease = true
+        try power.switchAssertionType(to: system)
+        provider.shouldFailRelease = false
+        try power.decaffeinate()
+        XCTAssertTrue(provider.activeAssertions.isEmpty)
+        XCTAssertEqual(power.pendingReleaseCount, 0)
+    }
+
+    func testRequestedTypeSurvivesSwitch() throws {
+        try power.caffeinate()
+        try power.switchAssertionType(to: system)
+        XCTAssertEqual(power.requestedAssertionType, display)
+        XCTAssertEqual(power.currentAssertionType, system)
+    }
+
     func testNoOpWhenDecaffeinated() throws {
         try power.switchAssertionType(to: system)
         XCTAssertEqual(provider.createCallCount, 0)
@@ -385,6 +552,31 @@ final class SwitchAssertionTypeTests: XCTestCase {
         try power.caffeinate(until: Date().addingTimeInterval(-5))
         XCTAssertEqual(fired, 0)
         XCTAssertFalse(power.state.isActive)
+    }
+}
+
+// MARK: - Display Sleeper
+
+final class PmsetOutcomeTests: XCTestCase {
+    private func isFailure(_ result: Result<Void, Error>) -> Bool {
+        if case .failure = result { return true }
+        return false
+    }
+
+    func testCleanExitIsSuccess() {
+        XCTAssertFalse(isFailure(PmsetDisplaySleeper.outcome(status: 0, stderr: "", timedOut: false)))
+    }
+
+    func testZeroExitWithStderrIsFailure() {
+        XCTAssertTrue(isFailure(PmsetDisplaySleeper.outcome(status: 0, stderr: "Error: could not sleep display", timedOut: false)))
+    }
+
+    func testNonZeroExitIsFailure() {
+        XCTAssertTrue(isFailure(PmsetDisplaySleeper.outcome(status: 1, stderr: "", timedOut: false)))
+    }
+
+    func testTimeoutIsFailureEvenWithZeroStatus() {
+        XCTAssertTrue(isFailure(PmsetDisplaySleeper.outcome(status: 0, stderr: "", timedOut: true)))
     }
 }
 
