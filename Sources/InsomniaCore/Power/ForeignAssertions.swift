@@ -48,6 +48,18 @@ public struct ForeignAssertion: Equatable, Sendable {
         Self.idleBlockingTypes.contains(type)
     }
 
+    /// Assertion types that keep the display on, which also stops macOS turning the display off.
+    /// `NoDisplaySleepAssertion` is the legacy name some apps still use.
+    static let displayBlockingTypes: Set<String> = [
+        "PreventUserIdleDisplaySleep",
+        "NoDisplaySleepAssertion",
+    ]
+
+    /// Whether this assertion keeps the display awake (and so blocks display sleep on the lock screen).
+    public var blocksDisplaySleep: Bool {
+        Self.displayBlockingTypes.contains(type)
+    }
+
     /// Process names whose assertions are macOS's own sleep policy, not an app choosing to stay awake.
     /// `powerd` always holds "Prevent sleep while display is on", so listing it would be permanent noise.
     static let systemPolicyProcessNames: Set<String> = ["powerd"]

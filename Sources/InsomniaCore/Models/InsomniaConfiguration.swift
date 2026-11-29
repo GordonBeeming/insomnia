@@ -47,6 +47,8 @@ private enum ConfigKeys {
     static var launchAtLogin: String { "\(BuildEnvironment.defaultsPrefix)launchAtLogin" }
     /// Whether Insomnia enforces that nothing else keeps the Mac awake while decaffeinated.
     static var onlyInsomniaKeepsAwake: String { "\(BuildEnvironment.defaultsPrefix)onlyInsomniaKeepsAwake" }
+    /// Whether a locked, caffeinated Mac drops its display assertion so macOS can turn the display off.
+    static var letDisplaySleepWhenLocked: String { "\(BuildEnvironment.defaultsPrefix)letDisplaySleepWhenLocked" }
     /// JSON-encoded array of schedule rules.
     static var scheduleRules: String { "\(BuildEnvironment.defaultsPrefix)scheduleRules" }
 }
@@ -111,6 +113,21 @@ public final class InsomniaConfiguration {
     /// Called when `onlyInsomniaKeepsAwake` flips from off to on; the app wires it to an immediate enforcement pass.
     @ObservationIgnored public var onEnforcementEnabled: (() -> Void)?
 
+    /// Whether, while caffeinated and locked, Insomnia holds a system-sleep-only assertion so macOS can turn the
+    /// display off.
+    /// On by default: the key is absent until the user changes it.
+    public var letDisplaySleepWhenLocked: Bool {
+        didSet {
+            // Persist the updated value to UserDefaults
+            defaults.set(letDisplaySleepWhenLocked, forKey: ConfigKeys.letDisplaySleepWhenLocked)
+            // Flipping while locked must change the held assertion right away, in either direction
+            if letDisplaySleepWhenLocked != oldValue { onLetDisplaySleepWhenLockedChanged?() }
+        }
+    }
+
+    /// Called whenever `letDisplaySleepWhenLocked` changes; the lock-screen policy re-applies itself.
+    @ObservationIgnored public var onLetDisplaySleepWhenLockedChanged: (() -> Void)?
+
     /// The configured schedule rules for automatic caffeination.
     public var scheduleRules: [ScheduleRule] {
         didSet {
@@ -139,6 +156,8 @@ public final class InsomniaConfiguration {
         self.launchAtLogin = defaults.bool(forKey: ConfigKeys.launchAtLogin)
         // Absent key means the user never chose, so default to enforcing
         self.onlyInsomniaKeepsAwake = defaults.object(forKey: ConfigKeys.onlyInsomniaKeepsAwake) as? Bool ?? true
+        // Absent key means the user never chose, so default to letting the display sleep
+        self.letDisplaySleepWhenLocked = defaults.object(forKey: ConfigKeys.letDisplaySleepWhenLocked) as? Bool ?? true
         // Load schedule rules from JSON data
         self.scheduleRules = InsomniaConfiguration.loadScheduleRules(from: defaults)
     }

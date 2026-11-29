@@ -32,8 +32,14 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     /// Set of currently active assertion IDs.
     var activeAssertions: Set<UInt32> = []
 
+    /// Every provider call in order, as "create" or "release".
+    var calls: [String] = []
+
     /// Whether the next createAssertion call should throw an error.
     var shouldFailCreate = false
+
+    /// IDs whose release always fails, for a stuck assertion that other releases work around.
+    var failingReleaseIDs: Set<UInt32> = []
 
     /// Whether the next releaseAssertion call should throw an error.
     var shouldFailRelease = false
@@ -42,6 +48,7 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     func createAssertion(type: String, reason: String) throws -> UInt32 {
         // Increment call counter for test verification
         createCallCount += 1
+        calls.append("create")
         lastAssertionType = type
         lastReason = reason
         // Simulate failure if configured
@@ -59,8 +66,9 @@ final class MockPowerAssertionProvider: PowerAssertionProviding, @unchecked Send
     func releaseAssertion(_ assertionID: UInt32) throws {
         // Increment call counter for test verification
         releaseCallCount += 1
+        calls.append("release")
         // Simulate failure if configured
-        if shouldFailRelease {
+        if shouldFailRelease || failingReleaseIDs.contains(assertionID) {
             throw PowerAssertionError.releaseFailed(ioReturn: -1)
         }
         // Remove from active set
@@ -256,5 +264,33 @@ final class PowerAssertionManagerTests: XCTestCase {
         }
         // State should remain decaffeinated
         XCTAssertEqual(manager.state, .decaffeinated)
+    }
+}
+
+
+// MARK: - Release Retry Timer
+
+/// A release that still fails at decaffeinate is retried by the manager's own timer until it clears.
+final class PendingReleaseTimerTests: XCTestCase {
+    func testTimerClearsStuckReleaseAfterDecaffeinate() throws {
+        let provider = MockPowerAssertionProvider()
+        let power = PowerAssertionManager(provider: provider, releaseRetryDelay: 0.05)
+        try power.caffeinate()
+        provider.shouldFailRelease = true
+        try power.switchAssertionType(to: .preventUserIdleSystemSleep)
+        // The current assertion releases fine at decaffeinate; the replaced one is stuck for now.
+        provider.shouldFailRelease = false
+        let stuck = try XCTUnwrap(provider.activeAssertions.min())
+        provider.failingReleaseIDs = [stuck]
+        try power.decaffeinate()
+        XCTAssertEqual(power.pendingReleaseCount, 1)
+        provider.failingReleaseIDs = []
+        let cleared = expectation(description: "timer cleared the pending release")
+        Task { @MainActor in
+            while power.pendingReleaseCount > 0 { try? await Task.sleep(nanoseconds: 20_000_000) }
+            cleared.fulfill()
+        }
+        wait(for: [cleared], timeout: 3)
+        XCTAssertTrue(provider.activeAssertions.isEmpty)
     }
 }

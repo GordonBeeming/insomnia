@@ -14,6 +14,7 @@ import InsomniaCore
 ///   the GUI and the IPC server
 /// - Starts the ``IPCServer`` on launch so the CLI can communicate
 /// - Runs the ``SleepEnforcer`` that ends other apps' caffeinate while decaffeinated
+/// - Runs the ``LockedDisplayPolicy`` that lets a locked, caffeinated Mac turn its display off
 /// - Starts the ``UpdateChecker`` for periodic GitHub release checks
 /// - Releases all power assertions and stops the IPC server on termination
 @MainActor
@@ -29,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Enforces "only Insomnia keeps my Mac awake" while decaffeinated.
     lazy var sleepEnforcer = SleepEnforcer(powerManager: scheduler.powerManager, configuration: configuration)
+
+    /// Swaps to a system-sleep-only assertion while locked so macOS can sleep the display.
+    lazy var lockedDisplayPolicy = LockedDisplayPolicy(powerManager: scheduler.powerManager, configuration: configuration)
 
     /// The update checker that periodically queries GitHub for new releases.
     let updateChecker = UpdateChecker()
@@ -66,12 +70,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Sweep right after every way of decaffeinating, then every 30 s
         scheduler.powerManager.onDecaffeinated = { [weak self] in
             // decaffeinate() can come from the IPC thread; the enforcer lives on the main actor
-            Task { @MainActor in self?.sleepEnforcer.enforceNow() }
+            Task { @MainActor in
+                self?.sleepEnforcer.enforceNow()
+                // Ends the lock-screen sweep timers when caffeination ends while locked
+                self?.lockedDisplayPolicy.refresh()
+            }
         }
         configuration.onEnforcementEnabled = { [weak self] in
             Task { @MainActor in self?.sleepEnforcer.enforceNow() }
         }
         sleepEnforcer.start()
+        lockedDisplayPolicy.start()
 
         // Start periodic update checks (hourly, with an initial check on launch)
         updateChecker.startPeriodicChecks()
@@ -86,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduler.powerManager.onDecaffeinated = nil
         configuration.onEnforcementEnabled = nil
         sleepEnforcer.stop()
+        lockedDisplayPolicy.stop()
 
         // Release all power assertions and stop watches
         do {

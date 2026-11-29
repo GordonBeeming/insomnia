@@ -6,6 +6,7 @@
 
 import Foundation
 import IOKit.pwr_mgt
+import os
 
 // MARK: - Power Assertion Provider Protocol
 
@@ -127,8 +128,32 @@ public final class PowerAssertionManager {
     /// Observed by the UI to update display and menu bar status.
     public private(set) var state: PowerState = .decaffeinated
 
-    /// The type of assertion currently active, if any.
+    /// The type of assertion currently held, if any. May differ from `requestedAssertionType` while
+    /// the lock-screen policy has swapped a display assertion for a system-only one.
     public private(set) var currentAssertionType: PowerAssertionType?
+
+    /// The type the caller asked for in the latest caffeinate call, nil while decaffeinated.
+    /// The lock-screen policy restores this on unlock, so a schedule that asked for system-only
+    /// sleep prevention never ends up holding the display awake.
+    public private(set) var requestedAssertionType: PowerAssertionType?
+
+    /// Assertions whose release failed. They are still held by the system, so they stay tracked and
+    /// are retried; forgetting one would leak it until Insomnia exits.
+    private var pendingReleaseIDs: Set<UInt32> = []
+
+    /// How many failed releases are still waiting for a retry (exposed for tests).
+    public var pendingReleaseCount: Int { pendingReleaseIDs.count }
+
+    /// Retries failed releases on its own, so a leaked assertion is cleaned up even when nothing else
+    /// (the lock-screen policy, a new caffeinate) ever calls in again.
+    @ObservationIgnored private var releaseRetryTimer: Timer?
+    /// Delay before the next retry; doubles after each failed round up to `maxReleaseRetryDelay`.
+    @ObservationIgnored private var releaseRetryDelay: TimeInterval
+    @ObservationIgnored private let initialReleaseRetryDelay: TimeInterval
+    /// Upper bound for the retry backoff, in seconds.
+    static let maxReleaseRetryDelay: TimeInterval = 300
+
+    @ObservationIgnored private let logger = Logger(subsystem: BuildEnvironment.bundleIdentifier, category: "PowerAssertionManager")
 
     /// The IOKit assertion ID for the currently active assertion.
     /// Used to release the assertion when decaffeinating.
@@ -142,6 +167,11 @@ public final class PowerAssertionManager {
     /// (timer, app quit, schedule, IPC, menu), so the SleepEnforcer can sweep immediately.
     @ObservationIgnored public var onDecaffeinated: (() -> Void)?
 
+    /// Called at the end of every successful caffeinate path (indefinite, timed, app-watch), the
+    /// counterpart of `onDecaffeinated`, so the lock-screen policy can pick the right assertion type
+    /// when caffeination starts while the Mac is already locked.
+    @ObservationIgnored public var onCaffeinated: (() -> Void)?
+
     /// The provider used to create and release IOKit assertions.
     /// Injected for testability — defaults to real IOKit calls.
     private let provider: PowerAssertionProviding
@@ -151,9 +181,12 @@ public final class PowerAssertionManager {
     /// Creates a power assertion manager with the given provider.
     ///
     /// - Parameter provider: The assertion provider to use. Defaults to the real IOKit provider.
-    public init(provider: PowerAssertionProviding = IOKitPowerAssertionProvider.shared) {
+    /// - Parameter releaseRetryDelay: First delay before retrying a failed release; tests shorten it.
+    public init(provider: PowerAssertionProviding = IOKitPowerAssertionProvider.shared, releaseRetryDelay: TimeInterval = 30) {
         // Store the provider for creating/releasing assertions
         self.provider = provider
+        self.initialReleaseRetryDelay = releaseRetryDelay
+        self.releaseRetryDelay = releaseRetryDelay
     }
 
     // MARK: - Caffeination Methods
@@ -175,7 +208,9 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedIndefinitely
+        onCaffeinated?()
     }
 
     /// Starts timed caffeination for a specific duration.
@@ -214,9 +249,12 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedUntil(date)
         // Schedule a timer to auto-decaffeinate when the time expires
         scheduleExpiryTimer(for: date)
+        // A date already in the past decaffeinates inside the call above; nothing to announce then
+        if state.isActive { onCaffeinated?() }
     }
 
     /// Toggles between caffeinated and decaffeinated states.
@@ -247,6 +285,9 @@ public final class PowerAssertionManager {
         // Reset state to decaffeinated
         state = .decaffeinated
         currentAssertionType = nil
+        requestedAssertionType = nil
+        // Leaked assertions from earlier swaps are retried now and, if still stuck, by the retry timer
+        retryPendingReleases()
         // Notify last so listeners see the final decaffeinated state
         onDecaffeinated?()
     }
@@ -276,10 +317,73 @@ public final class PowerAssertionManager {
         // Store the assertion ID and update state
         assertionID = id
         currentAssertionType = type
+        requestedAssertionType = type
         state = .caffeinatedWhileRunning(
             bundleIdentifier: bundleIdentifier,
             appName: appName
         )
+        onCaffeinated?()
+    }
+
+    /// Swaps the active assertion for one of another type without ending caffeination.
+    ///
+    /// The new assertion is created before the old one is released, so the Mac is never unprotected
+    /// in between. `state` and any expiry timer are left alone, and `onDecaffeinated` does not fire:
+    /// to every observer, caffeination simply continues. A no-op when decaffeinated or already of that type.
+    ///
+    /// - Parameter type: The assertion type to hold from now on.
+    /// - Throws: If the new assertion can't be created (the old one stays in place). A failed release of the
+    ///   old one doesn't throw: the swap itself succeeded, and the old ID is kept for retry.
+    public func switchAssertionType(to type: PowerAssertionType) throws {
+        guard state.isActive, let oldID = assertionID, currentAssertionType != type else { return }
+        let newID = try provider.createAssertion(
+            type: type.iokitAssertionType,
+            reason: "Insomnia: \(type.displayDescription)"
+        )
+        assertionID = newID
+        currentAssertionType = type
+        do {
+            try provider.releaseAssertion(oldID)
+        } catch {
+            pendingReleaseIDs.insert(oldID)
+            logger.error("Could not release replaced assertion \(oldID, privacy: .public), will retry: \(error.localizedDescription, privacy: .public)")
+        }
+        retryPendingReleases()
+    }
+
+    /// Retries every release that failed earlier, logging each failure and keeping the ones that still fail.
+    public func retryPendingReleases() {
+        for id in pendingReleaseIDs {
+            do {
+                try provider.releaseAssertion(id)
+                pendingReleaseIDs.remove(id)
+            } catch {
+                logger.error("Retry to release assertion \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        syncReleaseRetryTimer()
+    }
+
+    /// Arms the backoff retry timer while releases are pending, and disarms it (resetting the backoff) once none are.
+    private func syncReleaseRetryTimer() {
+        guard !pendingReleaseIDs.isEmpty else {
+            releaseRetryTimer?.invalidate()
+            releaseRetryTimer = nil
+            releaseRetryDelay = initialReleaseRetryDelay
+            return
+        }
+        guard releaseRetryTimer == nil else { return }
+        let delay = releaseRetryDelay
+        // Doubling per armed round gives the backoff; a manual retry that clears the set resets it.
+        releaseRetryDelay = min(delay * 2, max(Self.maxReleaseRetryDelay, initialReleaseRetryDelay))
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.releaseRetryTimer = nil
+            self.retryPendingReleases()
+        }
+        // The main run loop, whichever thread decaffeinate() was called from (IPC, timer, menu).
+        RunLoop.main.add(timer, forMode: .common)
+        releaseRetryTimer = timer
     }
 
     // MARK: - Private Helpers
@@ -292,6 +396,8 @@ public final class PowerAssertionManager {
         // Cancel any pending expiry timer
         expiryTimer?.invalidate()
         expiryTimer = nil
+        // Earlier failed releases are retried whenever the current assertion changes hands
+        retryPendingReleases()
         // Release the IOKit assertion if we have one
         if let id = assertionID {
             try provider.releaseAssertion(id)

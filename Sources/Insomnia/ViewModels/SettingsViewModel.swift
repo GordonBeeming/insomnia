@@ -52,6 +52,12 @@ final class SettingsViewModel {
         set { configuration.onlyInsomniaKeepsAwake = newValue }
     }
 
+    /// Whether a locked, caffeinated Mac lets macOS turn the display off.
+    var letDisplaySleepWhenLocked: Bool {
+        get { configuration.letDisplaySleepWhenLocked }
+        set { configuration.letDisplaySleepWhenLocked = newValue }
+    }
+
     // MARK: - Appearance Settings
 
     /// The visual style of the menu bar icon.
