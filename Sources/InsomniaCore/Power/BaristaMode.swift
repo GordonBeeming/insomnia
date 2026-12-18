@@ -117,9 +117,11 @@ public final class BaristaMode {
     ) -> [BaristaAction] {
         guard let lidClosed else { return [] }
 
-        if lidClosed {
-            // A monitor plus the opt-in setting means the user is still working: leave everything as is.
-            if stayAwakeWithDisplay && externalDisplay { return [] }
+        // A closed lid docked to an external display, with the opt-in setting, is a working clamshell
+        // setup: it gets the lid-open treatment (Wi-Fi restored if ours, caffeinated) rather than sleep.
+        let sleepsOnClose = lidClosed && !(stayAwakeWithDisplay && externalDisplay)
+
+        if sleepsOnClose {
             var actions: [BaristaAction] = [.decaffeinate]
             if wifiOn == true { actions.append(.wifiOff) }
             // Every closed-lid path sleeps, launch and enable included: a restart with the lid shut must
@@ -160,6 +162,10 @@ public final class BaristaMode {
     private var isRunning = false
     /// Bumped on every start and stop, so a callback queued by an earlier run (or an old source) can tell it is stale.
     private var generation = 0
+    /// Whether the current caffeination was started by Barista. Only then does turning Barista off end it;
+    /// a manual session that was already running when Barista came on is left alone. In memory only: after a
+    /// restart Barista can't tell its session from a manual one, and leaving it running is the safe side.
+    private var ownsSession = false
 
     // MARK: - Initialization
 
@@ -233,17 +239,33 @@ public final class BaristaMode {
         handle(closed ? .lidClosed : .lidOpened)
     }
 
-    /// Barista was switched off: give Wi-Fi back if Barista took it, and forget the lid state.
+    /// Barista was switched off: give Wi-Fi back if Barista took it, hand caffeination back to the
+    /// schedules, and forget the lid state.
     private func handleDisabled() {
         lastLidClosed = nil
-        guard configuration.baristaTurnedWifiOff else { return }
-        // Only switch it on if it is still off; the user may already have turned it back on themselves.
-        if wifi.isPowerOn() == false {
-            logger.notice("Barista: restoring Wi-Fi because Barista was turned off")
-            perform("Wi-Fi on") { try wifi.setPower(true) }
+        restoreWifiAfterDisable()
+        if ownsSession {
+            ownsSession = false
+            perform("end Barista session") { try scheduler.cancelAll() }
         }
-        // Cleared whatever happened: with Barista off nothing is left to restore it later.
-        configuration.baristaTurnedWifiOff = false
+        // `isScheduleSuspended` follows `configuration.baristaMode`, already false here, so rules take effect now.
+        scheduler.evaluateSchedules()
+    }
+
+    /// Switches Wi-Fi back on if Barista turned it off, clearing the flag only once Wi-Fi is confirmed on.
+    private func restoreWifiAfterDisable() {
+        guard configuration.baristaTurnedWifiOff else { return }
+        switch wifi.isPowerOn() {
+        case true?:
+            // The user already turned it back on.
+            configuration.baristaTurnedWifiOff = false
+        case false?:
+            logger.notice("Barista: restoring Wi-Fi because Barista was turned off")
+            if perform("Wi-Fi on", { try wifi.setPower(true) }) { configuration.baristaTurnedWifiOff = false }
+        case nil:
+            // Unknown: keep the flag so the next lid-open (or re-enable) can still restore it.
+            logger.error("Barista: Wi-Fi state unreadable, keeping the restore flag")
+        }
     }
 
     /// Handles one event: reads the world, decides, applies.
@@ -273,14 +295,15 @@ public final class BaristaMode {
             wifiOn: wifi.isPowerOn(), weTurnedWifiOff: configuration.baristaTurnedWifiOff,
             isIndefinitelyCaffeinated: scheduler.powerManager.state == .caffeinatedIndefinitely
         )
-        // Recorded only once every step worked, so a failed attempt is retried by the next wake or lid signal.
-        if apply(actions) { lastLidClosed = closed }
+        // Recorded only once every step worked. After a failure the memory is dropped entirely, not left at
+        // the previous state, so the next signal for either lid state re-runs its actions.
+        lastLidClosed = apply(actions) ? closed : nil
     }
 
     /// Performs actions in order. Each failure is logged and the rest still run, so a Wi-Fi error never blocks sleep.
     ///
-    /// - Returns: false when decaffeinate, caffeinate or the sleep request failed. Wi-Fi failures don't count:
-    ///   retrying them on every signal would just re-trigger sleep.
+    /// - Returns: false when decaffeinate, caffeinate, the sleep request or a Wi-Fi restore failed. A failed
+    ///   Wi-Fi switch-off doesn't count: retrying it on every signal would just re-trigger sleep.
     private func apply(_ actions: [BaristaAction]) -> Bool {
         var succeeded = true
         for action in actions {
@@ -289,7 +312,11 @@ public final class BaristaMode {
             case .decaffeinate:
                 // cancelAll rather than powerManager.decaffeinate so the app watcher and the
                 // onDecaffeinated hook (the enforcer sweep) both run.
-                if !perform("decaffeinate", { try scheduler.cancelAll() }) { succeeded = false }
+                if perform("decaffeinate", { try scheduler.cancelAll() }) {
+                    ownsSession = false
+                } else {
+                    succeeded = false
+                }
             case .wifiOff:
                 if perform("Wi-Fi off", { try wifi.setPower(false) }) {
                     configuration.baristaTurnedWifiOff = true
@@ -297,6 +324,9 @@ public final class BaristaMode {
             case .wifiOn:
                 if perform("Wi-Fi on", { try wifi.setPower(true) }) {
                     configuration.baristaTurnedWifiOff = false
+                } else {
+                    // Retried by the wake re-checks; unlike switching off, this can't loop the Mac into sleep.
+                    succeeded = false
                 }
             case .clearWifiFlag:
                 configuration.baristaTurnedWifiOff = false
@@ -306,7 +336,7 @@ public final class BaristaMode {
                     if case .caffeinatedWhileRunning = scheduler.powerManager.state { try scheduler.cancelAll() }
                     try scheduler.powerManager.caffeinate()
                 }
-                if !ok { succeeded = false }
+                if ok { ownsSession = true } else { succeeded = false }
             case .sleepNow:
                 // The lid may have been reopened since the decision (Wi-Fi and decaffeinate take time);
                 // sleeping then would put a Mac the user is looking at straight back to sleep.

@@ -43,13 +43,22 @@ struct BaristaCommand: ParsableCommand {
     // MARK: - Execution
 
     /// Sends the query or set command to the GUI and prints the result.
+    ///
+    /// Both failure paths (app not running, server error) print their message
+    /// and exit non-zero so scripts can tell them from a successful query.
     mutating func run() throws {
         let client = IPCClient()
 
         guard client.isGUIRunning else {
             // Barista needs the app's lid observer, so there is nothing to show or set standalone
-            CLIOutput.printError("Insomnia.app is not running. Barista mode needs the app.")
-            return
+            let message = "Insomnia.app is not running. Barista mode needs the app."
+            if json {
+                // No barista keys: the state is unknown, not "off"
+                printJSON(["guiRunning": false, "error": message])
+            } else {
+                CLIOutput.printError(message)
+            }
+            throw ExitCode.failure
         }
 
         let command: IPCCommand
@@ -60,9 +69,21 @@ struct BaristaCommand: ParsableCommand {
         }
 
         let response = try client.send(command)
-        if json, case .barista(let enabled, let stayAwake) = response {
-            printJSON(enabled: enabled, stayAwakeWithExternalDisplay: stayAwake)
-        } else {
+        switch response {
+        case .barista(let enabled, let stayAwake) where json:
+            printJSON([
+                "barista": enabled,
+                "stayAwakeWithExternalDisplay": stayAwake,
+                "guiRunning": true,
+            ])
+        case .error(let message):
+            if json {
+                printJSON(["guiRunning": true, "error": message])
+            } else {
+                CLIOutput.printError(message)
+            }
+            throw ExitCode.failure
+        default:
             CLIOutput.printResponse(response)
         }
     }
@@ -78,13 +99,8 @@ struct BaristaCommand: ParsableCommand {
         }
     }
 
-    /// Prints the state as pretty-printed JSON with stable key order.
-    private func printJSON(enabled: Bool, stayAwakeWithExternalDisplay: Bool) {
-        let dict: [String: Any] = [
-            "barista": enabled,
-            "stayAwakeWithExternalDisplay": stayAwakeWithExternalDisplay,
-            "guiRunning": true,
-        ]
+    /// Prints a dictionary as pretty-printed JSON with stable key order.
+    private func printJSON(_ dict: [String: Any]) {
         do {
             let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
             if let text = String(data: data, encoding: .utf8) { print(text) }

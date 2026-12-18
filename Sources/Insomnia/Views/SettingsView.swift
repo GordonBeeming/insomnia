@@ -78,7 +78,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Toggle("Stay awake with an external display", isOn: $viewModel.baristaStayAwakeWithExternalDisplay)
                     .disabled(!viewModel.baristaMode)
-                Text("With a monitor connected, closing the lid does nothing.")
+                Text("With a monitor connected, a closed lid counts as open: Wi-Fi stays on and the Mac stays caffeinated.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

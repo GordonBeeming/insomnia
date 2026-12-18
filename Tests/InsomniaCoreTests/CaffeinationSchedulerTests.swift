@@ -197,12 +197,18 @@ final class CaffeinationSchedulerTests: XCTestCase {
 
     /// Tests that a suspended scheduler ignores active rules and resumes once released.
     func testEvaluateSchedulesSkippedWhileSuspended() {
+        // A window from an hour ago to an hour ahead, so it contains "now" at any time of day
+        // (across midnight it becomes an overnight window, which all-weekday rules still match).
+        let calendar = Calendar.current
+        let now = Date()
+        let hour = calendar.component(.hour, from: now)
+        let minute = calendar.component(.minute, from: now)
         var start = DateComponents()
-        start.hour = 0
-        start.minute = 0
+        start.hour = (hour + 23) % 24
+        start.minute = minute
         var end = DateComponents()
-        end.hour = 23
-        end.minute = 59
+        end.hour = (hour + 1) % 24
+        end.minute = minute
         let rule = ScheduleRule(weekdays: Set(Weekday.allCases), startTime: start, endTime: end)
         var suspended = true
         scheduler.isScheduleSuspended = { suspended }

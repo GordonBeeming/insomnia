@@ -119,7 +119,7 @@ Barista mode lets the lid decide. With the lid open, Wi-Fi is on and the Mac is 
 Turn it on in Settings, under Barista, or with `insomnia barista on`. Two settings:
 
 - **Barista mode** switches the whole thing on or off.
-- **Stay awake with an external display** makes a lid close do nothing while a monitor is connected. It's off by default, so closing the lid sleeps the Mac even with a monitor plugged in.
+- **Stay awake with an external display** means that with a monitor connected, a closed lid counts as open: Wi-Fi stays on and the Mac stays caffeinated. It's off by default, so closing the lid sleeps the Mac even with a monitor plugged in.
 
 While Barista is on, manual caffeinate, decaffeinate, toggle, timed and app-watching modes are locked, and so are schedule changes. The menu hides those items, the CLI refuses them, and saved schedules pause until you run `insomnia barista off`. `insomnia barista` on its own prints the current state (add `--json` for scripts).
 

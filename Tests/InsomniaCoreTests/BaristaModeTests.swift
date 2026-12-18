@@ -84,8 +84,10 @@ final class BaristaDecisionTests: XCTestCase {
         XCTAssertEqual(decide(.lidClosed, wifi: nil), [.decaffeinate, .sleepNow])
     }
 
-    func testExternalDisplayWithSettingOnDoesNothing() {
-        XCTAssertEqual(decide(.lidClosed, external: true, stay: true), [])
+    func testDockedClosedLidBehavesLikeOpen() {
+        XCTAssertEqual(decide(.lidClosed, external: true, stay: true), [.caffeinate])
+        XCTAssertEqual(decide(.lidClosed, external: true, stay: true, wifi: false, flag: true), [.wifiOn, .caffeinate])
+        XCTAssertEqual(decide(.lidClosed, external: true, stay: true, caffeinated: true), [])
     }
 
     func testExternalDisplayWithSettingOffStillSleeps() {
@@ -104,8 +106,8 @@ final class BaristaDecisionTests: XCTestCase {
         XCTAssertEqual(decide(.enabled), [.decaffeinate, .wifiOff, .sleepNow])
     }
 
-    func testLaunchWithExternalDisplayAndSettingDoesNothing() {
-        XCTAssertEqual(decide(.launch, external: true, stay: true), [])
+    func testLaunchDockedClosedCaffeinates() {
+        XCTAssertEqual(decide(.launch, external: true, stay: true), [.caffeinate])
     }
 
     func testOpenRestoresWifiWeTurnedOffThenCaffeinates() {
@@ -364,7 +366,7 @@ final class BaristaModeTests: XCTestCase {
         XCTAssertFalse(config.baristaTurnedWifiOff)
     }
 
-    func testDisablingClearsFlagEvenWhenWifiRestoreFails() async {
+    func testDisablingKeepsFlagWhenWifiRestoreFails() async {
         config.baristaTurnedWifiOff = true
         wifi.on = false
         wifi.failSet = true
@@ -372,16 +374,106 @@ final class BaristaModeTests: XCTestCase {
         config.baristaMode = false
         await Task.yield()
         await Task.yield()
-        XCTAssertFalse(config.baristaTurnedWifiOff)
+        XCTAssertTrue(config.baristaTurnedWifiOff)
     }
 
-    func testWifiFailureStillSleepsAndLeavesFlagClear() {
-        wifi.failSet = true
+    func testDisablingKeepsFlagWhenWifiStateUnreadable() async {
+        config.baristaTurnedWifiOff = true
+        wifi.on = nil
+        barista.start()
+        config.baristaMode = false
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(config.baristaTurnedWifiOff)
+        XCTAssertEqual(wifi.setCalls, [])
+    }
+
+    func testDockedClosedLidKeepsCaffeinatedAndRestoresWifi() {
+        config.baristaStayAwakeWithExternalDisplay = true
+        displays.external = true
+        config.baristaTurnedWifiOff = true
+        wifi.on = false
+        lid.closed = true
+        barista.start()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+        XCTAssertEqual(wifi.setCalls, [true])
+        XCTAssertEqual(sleeper.count, 0)
+    }
+
+    func testFailureInvalidatesDedupeSoEitherStateRetries() {
+        barista.start()
+        // Close with the sleep request failing: Wi-Fi goes off, decaffeinated, sleep throws.
+        sleeper.fail = true
+        lid.closed = true
+        events.fire()
+        XCTAssertEqual(wifi.setCalls, [false])
+        // Opening again must not be skipped as "same as last seen open".
+        lid.closed = false
+        events.fire()
+        XCTAssertEqual(wifi.setCalls, [false, true])
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+    }
+
+    func testFailedWifiRestoreOnOpenIsRetriedOnNextSignal() {
         barista.start()
         lid.closed = true
         events.fire()
-        XCTAssertEqual(sleeper.count, 1)
+        wifi.failSet = true
+        lid.closed = false
+        events.fire()
+        XCTAssertTrue(config.baristaTurnedWifiOff)
+        wifi.failSet = false
+        events.fire()
+        XCTAssertEqual(wifi.setCalls, [false, true, true])
         XCTAssertFalse(config.baristaTurnedWifiOff)
+    }
+
+    func testFailedWifiOffOnCloseDoesNotRepeatSleep() {
+        barista.start()
+        wifi.failSet = true
+        lid.closed = true
+        events.fire()
+        events.fire()
+        XCTAssertEqual(sleeper.count, 1)
+    }
+
+    func testDisablingEndsBaristaSessionAndSchedulesTakeOver() async {
+        scheduler.isScheduleSuspended = { [config] in config!.baristaMode }
+        barista.start()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+        config.baristaMode = false
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(scheduler.powerManager.state, .decaffeinated)
+    }
+
+    func testDisablingLeavesManualSessionAlone() async throws {
+        // Already indefinite when Barista starts, so Barista didn't caffeinate and doesn't own it.
+        try scheduler.powerManager.caffeinate()
+        barista.start()
+        config.baristaMode = false
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+    }
+
+    func testDisablingLetsActiveScheduleStartCaffeination() async {
+        scheduler.isScheduleSuspended = { [config] in config!.baristaMode }
+        // An all-day, all-weekday rule: window from an hour ago to an hour ahead of now.
+        let calendar = Calendar.current
+        let hour = calendar.component(.hour, from: Date())
+        let minute = calendar.component(.minute, from: Date())
+        scheduler.addScheduleRule(ScheduleRule(
+            weekdays: Set(Weekday.allCases),
+            startTime: DateComponents(hour: (hour + 23) % 24, minute: minute),
+            endTime: DateComponents(hour: (hour + 1) % 24, minute: minute)
+        ))
+        barista.start()
+        config.baristaMode = false
+        await Task.yield()
+        await Task.yield()
+        // Barista's session ended, then the schedule immediately took over.
+        XCTAssertTrue(scheduler.powerManager.state.isActive)
     }
 
     func testOpenReplacesTimedSessionWithIndefinite() throws {

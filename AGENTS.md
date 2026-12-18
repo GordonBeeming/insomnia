@@ -55,17 +55,17 @@ swift run InsomniaCLI status                       # run CLI
 
 Restarting Insomnia drops its power assertion. If it was caffeinated and the dev has been idle past the sleep timer, the Mac sleeps the moment the old app quits, and whatever they left running stops. Every upgrade or restart therefore goes like this:
 
-1. **Record the state.** Run `insomnia status --json` and keep `state`, `isActive`, `remainingSeconds` and `schedulesCount`. Also run `insomnia barista` and keep whether it's on. It must say `"guiRunning": true`; if it doesn't, the snapshot means nothing, so stop and ask.
+1. **Record the state.** Run `insomnia status --json` and keep `state`, `isActive`, `remainingSeconds` and `schedulesCount`. Also run `insomnia barista` and keep whether it's on. Releases before Barista have no such subcommand: if the installed CLI rejects `barista` as an unknown subcommand, Barista can't have been on, so record it as off. Any other failure (the GUI isn't reachable, a non-zero exit with an error) is not "off": stop and ask, like the `guiRunning` rule below. It must say `"guiRunning": true`; if it doesn't, the snapshot means nothing, so stop and ask.
 2. **Upgrade.** `brew upgrade --cask gordonbeeming/tap/insomnia`. Always use the full cask name, because an unrelated `insomnia` cask exists.
 3. **Bridge the gap, if `isActive` was true.** Quit the old app (`osascript -e 'tell application id "com.gordonbeeming.insomnia" to quit'`) and wait for its process to exit. Then start `insomnia caffeinate &` right away. With no app running, the CLI runs standalone and holds its own assertion until it's killed. The enforcer never touches it, because it only ends `/usr/bin/caffeinate`. Barista's IPC refusal doesn't apply to the bridge either: with no app up, the CLI never goes through IPC.
 4. **Start the new app.** `open -a /Applications/Insomnia.app`, then poll `insomnia status --json` until `guiRunning` is true. A restore sent before then runs standalone, where `status` can't see it.
 5. **Restore through the app:**
-   - If Barista was on, skip the restore. The new app starts, sees the lid open and caffeinates on its own. A restore sent to it would be refused anyway.
+   - If Barista was on, skip the restore: the CLI refuses it anyway. The new app caffeinates on its own when the lid is open, or when it's closed with "Stay awake with an external display" on and a monitor attached. Keep the step-3 bridge running until `insomnia status --json` shows `guiRunning` true and `isActive` true. If the lid is closed without that exception, the expected result is decaffeinated and the Mac will sleep, so that check never turns true: end the bridge as soon as `guiRunning` is true.
    - Indefinite: `insomnia caffeinate`.
    - Timed: `insomnia for <remainingSeconds, rounded up to a whole minute>`. Don't use `until`: it drops seconds and moves a time that has already passed to tomorrow. If the session had already expired, don't restore anything.
    - While an app runs: `insomnia while <bundle id>`, and only if that app is still running. Otherwise leave Insomnia decaffeinated.
    - If `schedulesCount` was above 0, the active state may have come from a schedule. Check that the schedules survived the restart instead of replaying the state by hand.
-6. **End the bridge.** Kill the standalone `insomnia caffeinate` from step 3. Then run `insomnia status` again (and `insomnia barista` if it was on) and confirm it matches step 1 before saying the install is done.
+6. **End the bridge.** Kill the standalone `insomnia caffeinate` from step 3. Then run `insomnia status` again (and `insomnia barista` if it was on) and confirm it matches step 1. A Barista session with the lid closed and no monitor exception is expected to read decaffeinated before saying the install is done.
 
 Never run `/Applications/Insomnia.app/Contents/MacOS/insomnia`. The filesystem is case-insensitive, so that path is the GUI binary: it starts a second app that takes over the IPC socket. Use `insomnia` from the PATH, which is the CLI.
 
