@@ -155,7 +155,8 @@ final class BaristaDecisionTests: XCTestCase {
 
 @MainActor
 final class BaristaModeTests: XCTestCase {
-    private let suite = "com.insomnia.tests.BaristaMode"
+    /// Unique per test (XCTest makes one instance per test method), so parallel processes never share a plist.
+    private let suite = "com.insomnia.tests.BaristaMode.\(UUID().uuidString)"
     private var config: InsomniaConfiguration!
     private var scheduler: CaffeinationScheduler!
     private var lid: FakeLid!
@@ -602,7 +603,8 @@ final class LidEventSourceWakeTests: XCTestCase {
 // MARK: - Configuration
 
 final class BaristaConfigurationTests: XCTestCase {
-    private let suite = "com.insomnia.tests.BaristaConfig"
+    /// Unique per test (XCTest makes one instance per test method), so parallel processes never share a plist.
+    private let suite = "com.insomnia.tests.BaristaConfig.\(UUID().uuidString)"
 
     override func tearDown() {
         UserDefaults.standard.removePersistentDomain(forName: suite)
