@@ -79,7 +79,12 @@ struct DurationPickerView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 // Disable start when duration is zero
-                .disabled(hours == 0 && minutes == 0)
+                .disabled((hours == 0 && minutes == 0) || viewModel.isBaristaActive)
+            }
+            if viewModel.isBaristaActive {
+                Text("Barista mode is on")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(24)

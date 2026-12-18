@@ -195,6 +195,33 @@ final class CaffeinationSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.powerManager.state.isActive)
     }
 
+    /// Tests that a suspended scheduler ignores active rules and resumes once released.
+    func testEvaluateSchedulesSkippedWhileSuspended() {
+        // A window from an hour ago to an hour ahead, so it contains "now" at any time of day
+        // (across midnight it becomes an overnight window, which all-weekday rules still match).
+        let calendar = Calendar.current
+        let now = Date()
+        let hour = calendar.component(.hour, from: now)
+        let minute = calendar.component(.minute, from: now)
+        var start = DateComponents()
+        start.hour = (hour + 23) % 24
+        start.minute = minute
+        var end = DateComponents()
+        end.hour = (hour + 1) % 24
+        end.minute = minute
+        let rule = ScheduleRule(weekdays: Set(Weekday.allCases), startTime: start, endTime: end)
+        var suspended = true
+        scheduler.isScheduleSuspended = { suspended }
+        // Adding evaluates immediately; the rule is stored but must not caffeinate.
+        scheduler.addScheduleRule(rule)
+        XCTAssertEqual(scheduler.scheduleRules.count, 1)
+        XCTAssertFalse(scheduler.powerManager.state.isActive)
+        // Once released, the stored rule takes effect again.
+        suspended = false
+        scheduler.evaluateSchedules()
+        XCTAssertTrue(scheduler.powerManager.state.isActive)
+    }
+
     /// Tests that evaluateSchedules does not deactivate user-initiated caffeination.
     func testEvaluateSchedulesDoesNotOverrideUserCaffeination() throws {
         // User-initiated caffeination

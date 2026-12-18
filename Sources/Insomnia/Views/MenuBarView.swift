@@ -36,26 +36,34 @@ struct MenuBarView: View {
 
         Divider()
 
-        // Primary toggle button — caffeinate or decaffeinate
-        toggleSection
+        if viewModel.isBaristaActive {
+            // The lid owns caffeination, so the manual controls and schedules are hidden
+            Text("\u{2615} Barista mode: the lid decides")
+                .disabled(true)
 
-        // Timed caffeination submenu
-        caffeinateForMenu
+            Divider()
+        } else {
+            // Primary toggle button — caffeinate or decaffeinate
+            toggleSection
 
-        // Caffeinate until a specific time
-        caffeinateUntilButton
+            // Timed caffeination submenu
+            caffeinateForMenu
 
-        // App-watching submenu
-        caffeinateWhileMenu
+            // Caffeinate until a specific time
+            caffeinateUntilButton
 
-        Divider()
+            // App-watching submenu
+            caffeinateWhileMenu
 
-        // Schedule editor link
-        Button("Schedules...") {
-            activateAndOpen(windowId: "schedules")
+            Divider()
+
+            // Schedule editor link
+            Button("Schedules...") {
+                activateAndOpen(windowId: "schedules")
+            }
+
+            Divider()
         }
-
-        Divider()
 
         // Settings, About, and Quit
         footerSection

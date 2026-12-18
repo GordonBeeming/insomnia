@@ -49,6 +49,12 @@ private enum ConfigKeys {
     static var onlyInsomniaKeepsAwake: String { "\(BuildEnvironment.defaultsPrefix)onlyInsomniaKeepsAwake" }
     /// Whether a locked, caffeinated Mac drops its display assertion so macOS can turn the display off.
     static var letDisplaySleepWhenLocked: String { "\(BuildEnvironment.defaultsPrefix)letDisplaySleepWhenLocked" }
+    /// Whether Barista mode (lid-driven caffeination and Wi-Fi) is on.
+    static var baristaMode: String { "\(BuildEnvironment.defaultsPrefix)baristaMode" }
+    /// Whether Barista leaves everything alone on lid close while an external display is attached.
+    static var baristaStayAwakeWithExternalDisplay: String { "\(BuildEnvironment.defaultsPrefix)baristaStayAwakeWithExternalDisplay" }
+    /// Internal state: Barista (not the user) switched Wi-Fi off, so Barista owes it back.
+    static var baristaTurnedWifiOff: String { "\(BuildEnvironment.defaultsPrefix)baristaTurnedWifiOff" }
     /// JSON-encoded array of schedule rules.
     static var scheduleRules: String { "\(BuildEnvironment.defaultsPrefix)scheduleRules" }
 }
@@ -128,6 +134,45 @@ public final class InsomniaConfiguration {
     /// Called whenever `letDisplaySleepWhenLocked` changes; the lock-screen policy re-applies itself.
     @ObservationIgnored public var onLetDisplaySleepWhenLockedChanged: (() -> Void)?
 
+    /// Whether Barista mode is on: the lid decides caffeination and Wi-Fi. Off by default.
+    public var baristaMode: Bool {
+        didSet {
+            // Persist the updated value to UserDefaults
+            defaults.set(baristaMode, forKey: ConfigKeys.baristaMode)
+            // Each direction has its own hook so enabling can act now and disabling can reset state
+            if baristaMode && !oldValue { onBaristaEnabled?() }
+            if !baristaMode && oldValue { onBaristaDisabled?() }
+        }
+    }
+
+    /// Called when `baristaMode` flips from off to on.
+    @ObservationIgnored public var onBaristaEnabled: (() -> Void)?
+
+    /// Called when `baristaMode` flips from on to off.
+    @ObservationIgnored public var onBaristaDisabled: (() -> Void)?
+
+    /// Whether a lid close with an external display attached leaves the Mac awake. Off by default.
+    public var baristaStayAwakeWithExternalDisplay: Bool {
+        didSet {
+            // Persist the updated value to UserDefaults
+            defaults.set(baristaStayAwakeWithExternalDisplay, forKey: ConfigKeys.baristaStayAwakeWithExternalDisplay)
+            // With the lid shut the policy outcome depends on this, so Barista must re-evaluate now
+            if baristaStayAwakeWithExternalDisplay != oldValue { onBaristaExternalDisplaySettingChanged?() }
+        }
+    }
+
+    /// Called whenever `baristaStayAwakeWithExternalDisplay` changes.
+    @ObservationIgnored public var onBaristaExternalDisplaySettingChanged: (() -> Void)?
+
+    /// Internal state, not shown in the UI: Barista switched Wi-Fi off and must switch it back on.
+    /// Persisted so it survives the Mac sleeping and the app restarting while asleep.
+    public var baristaTurnedWifiOff: Bool {
+        didSet {
+            // Persist the updated value to UserDefaults
+            defaults.set(baristaTurnedWifiOff, forKey: ConfigKeys.baristaTurnedWifiOff)
+        }
+    }
+
     /// The configured schedule rules for automatic caffeination.
     public var scheduleRules: [ScheduleRule] {
         didSet {
@@ -158,6 +203,10 @@ public final class InsomniaConfiguration {
         self.onlyInsomniaKeepsAwake = defaults.object(forKey: ConfigKeys.onlyInsomniaKeepsAwake) as? Bool ?? true
         // Absent key means the user never chose, so default to letting the display sleep
         self.letDisplaySleepWhenLocked = defaults.object(forKey: ConfigKeys.letDisplaySleepWhenLocked) as? Bool ?? true
+        // Absent keys mean off: Barista is opt-in and owes no Wi-Fi restore until it turns Wi-Fi off itself
+        self.baristaMode = defaults.bool(forKey: ConfigKeys.baristaMode)
+        self.baristaStayAwakeWithExternalDisplay = defaults.bool(forKey: ConfigKeys.baristaStayAwakeWithExternalDisplay)
+        self.baristaTurnedWifiOff = defaults.bool(forKey: ConfigKeys.baristaTurnedWifiOff)
         // Load schedule rules from JSON data
         self.scheduleRules = InsomniaConfiguration.loadScheduleRules(from: defaults)
     }

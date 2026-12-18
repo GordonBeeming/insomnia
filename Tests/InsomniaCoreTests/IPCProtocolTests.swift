@@ -167,6 +167,33 @@ final class IPCProtocolTests: XCTestCase {
         XCTAssertEqual(decoded, response)
     }
 
+    // MARK: - Barista Round-Trips
+
+    /// Tests encoding/decoding .setBarista for both values.
+    func testSetBaristaCommandRoundTrip() throws {
+        for enabled in [true, false] {
+            let command = IPCCommand.setBarista(enabled: enabled)
+            XCTAssertEqual(try roundTrip(command), command)
+        }
+    }
+
+    /// Tests encoding/decoding the .baristaStatus command.
+    func testBaristaStatusCommandRoundTrip() throws {
+        let command = IPCCommand.baristaStatus
+        XCTAssertEqual(try roundTrip(command), command)
+    }
+
+    /// Tests encoding/decoding the .barista response with both flags.
+    func testBaristaResponseRoundTrip() throws {
+        let response = IPCResponse.barista(enabled: true, stayAwakeWithExternalDisplay: false)
+        XCTAssertEqual(try roundTripResponse(response), response)
+        // The two flags must not be swapped on the wire
+        XCTAssertNotEqual(
+            try roundTripResponse(.barista(enabled: false, stayAwakeWithExternalDisplay: true)),
+            response
+        )
+    }
+
     // MARK: - Helpers
 
     /// Encodes and decodes an IPCCommand, returning the decoded result.

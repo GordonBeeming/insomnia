@@ -83,11 +83,12 @@ struct ScheduleEditorView: View {
 
                         // Delete button to remove this rule
                         Button(role: .destructive) {
-                            viewModel.scheduler.removeScheduleRule(id: rule.id)
+                            viewModel.removeScheduleRule(id: rule.id)
                         } label: {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
+                        .disabled(viewModel.isBaristaActive)
                     }
                 }
             }
@@ -166,12 +167,17 @@ struct ScheduleEditorView: View {
                     endTime: DateComponents(hour: endHour, minute: endMinute)
                 )
                 // Add to the scheduler
-                viewModel.scheduler.addScheduleRule(rule)
+                viewModel.addScheduleRule(rule)
                 // Reset the form for the next entry
                 selectedWeekdays = []
             }
             .buttonStyle(.borderedProminent)
-            .disabled(selectedWeekdays.isEmpty)
+            .disabled(selectedWeekdays.isEmpty || viewModel.isBaristaActive)
+            if viewModel.isBaristaActive {
+                Text("Barista mode is on")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding()
     }

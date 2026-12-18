@@ -1,6 +1,6 @@
 // SettingsView.swift — Insomnia GUI
 //
-// Form-based settings window with sections for General and Appearance
+// Form-based settings window with sections for General, Barista and Appearance
 // preferences. Binds to SettingsViewModel which wraps the
 // InsomniaConfiguration and handles side effects.
 
@@ -9,8 +9,9 @@ import InsomniaCore
 
 /// The settings window content, presented via the SwiftUI `Settings` scene.
 ///
-/// Organized into two sections:
+/// Organized into three sections:
 /// - **General**: Launch at login, only-Insomnia-keeps-awake enforcement, display sleep on lock
+/// - **Barista**: Lid-driven caffeination and Wi-Fi, and the external-display exception
 /// - **Appearance**: Icon style, visibility, and remaining time display
 struct SettingsView: View {
     // MARK: - Dependencies
@@ -25,11 +26,14 @@ struct SettingsView: View {
             // General application behavior settings
             generalSection
 
+            // Lid-driven caffeination
+            baristaSection
+
             // Visual appearance preferences
             appearanceSection
         }
         .formStyle(.grouped)
-        .frame(width: 450, height: 420)
+        .frame(width: 450, height: 540)
     }
 
     // MARK: - General Section
@@ -52,6 +56,29 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Toggle("Let the display turn off when locked", isOn: $viewModel.letDisplaySleepWhenLocked)
                 Text("While caffeinated and locked, the display can turn off. Your Mac still stays awake.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Barista Section
+
+    /// Settings for Barista mode, where the lid decides caffeination and Wi-Fi.
+    private var baristaSection: some View {
+        Section("Barista") {
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Barista mode", isOn: $viewModel.baristaMode)
+                Text("Lid open: Wi-Fi on and caffeinated. Lid closed: Wi-Fi off and the Mac sleeps.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Only meaningful while Barista is on, so it is greyed out otherwise
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Stay awake with an external display", isOn: $viewModel.baristaStayAwakeWithExternalDisplay)
+                    .disabled(!viewModel.baristaMode)
+                Text("With a monitor connected, a closed lid counts as open: Wi-Fi stays on and the Mac stays caffeinated.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
