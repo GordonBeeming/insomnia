@@ -61,6 +61,8 @@ public enum BaristaEvent: Equatable, Sendable {
     case launch
     /// Barista mode was just switched on.
     case enabled
+    /// An input to the closed-lid policy changed without the lid moving (the external-display setting).
+    case configurationChanged
 }
 
 /// One step Barista performs, in order.
@@ -156,7 +158,9 @@ public final class BaristaMode {
 
     // MARK: - State
 
-    /// The last lid state acted on, so a repeated notification for the same state is ignored.
+    /// The last effective state acted on (lid closed and not docked-and-staying-awake), so a repeated
+    /// notification for the same state is ignored. Keyed on the policy outcome rather than the raw lid so a
+    /// change to the setting or the attached display, with the lid shut, still counts as a change.
     private var lastLidClosed: Bool?
     /// Whether `start()` has run without a later `stop()`; events arriving otherwise do nothing.
     private var isRunning = false
@@ -205,6 +209,12 @@ public final class BaristaMode {
                 self.handle(.enabled)
             }
         }
+        configuration.onBaristaExternalDisplaySettingChanged = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == current else { return }
+                self.handle(.configurationChanged)
+            }
+        }
         configuration.onBaristaDisabled = { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
@@ -225,6 +235,7 @@ public final class BaristaMode {
         events.stop()
         configuration.onBaristaEnabled = nil
         configuration.onBaristaDisabled = nil
+        configuration.onBaristaExternalDisplaySettingChanged = nil
         lastLidClosed = nil
     }
 
@@ -279,25 +290,29 @@ public final class BaristaMode {
             return
         }
 
+        let external = displays.hasExternalDisplay()
+        let stay = configuration.baristaStayAwakeWithExternalDisplay
+        let effectiveClosed = closed && !(stay && external)
+
         switch event {
         case .lidClosed where !closed, .lidOpened where closed:
             logger.debug("Ignoring stale lid event; the lid reads \(closed ? "closed" : "open", privacy: .public)")
             return
-        case .lidClosed, .lidOpened:
-            guard closed != lastLidClosed else { return }
+        case .lidClosed, .lidOpened, .configurationChanged:
+            guard effectiveClosed != lastLidClosed else { return }
         case .launch, .enabled:
             break
         }
 
         let actions = Self.decide(
-            event: event, lidClosed: closed, externalDisplay: displays.hasExternalDisplay(),
-            stayAwakeWithDisplay: configuration.baristaStayAwakeWithExternalDisplay,
+            event: event, lidClosed: closed, externalDisplay: external,
+            stayAwakeWithDisplay: stay,
             wifiOn: wifi.isPowerOn(), weTurnedWifiOff: configuration.baristaTurnedWifiOff,
             isIndefinitelyCaffeinated: scheduler.powerManager.state == .caffeinatedIndefinitely
         )
         // Recorded only once every step worked. After a failure the memory is dropped entirely, not left at
         // the previous state, so the next signal for either lid state re-runs its actions.
-        lastLidClosed = apply(actions) ? closed : nil
+        lastLidClosed = apply(actions) ? effectiveClosed : nil
     }
 
     /// Performs actions in order. Each failure is logged and the rest still run, so a Wi-Fi error never blocks sleep.
@@ -406,6 +421,8 @@ public final class IOKitLidEventSource: LidEventSourcing {
     private var rootDomain: io_registry_entry_t = IO_OBJECT_NULL
     private var box: Unmanaged<LidCallbackBox>?
     private var wakeObserver: NSObjectProtocol?
+    /// Fires when displays are plugged, unplugged or rearranged, which can flip the docked-clamshell policy.
+    private var screenObserver: NSObjectProtocol?
     /// The handler given to `start`, kept for the delayed wake re-checks.
     private var currentHandler: (@MainActor @Sendable () -> Void)?
     /// Pending delayed re-checks after a wake; cancelled by the next wake and by `stop()`.
@@ -479,6 +496,11 @@ public final class IOKitLidEventSource: LidEventSourcing {
         ) { [weak self] _ in
             Task { @MainActor in self?.wakeReceived() }
         }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.currentHandler?() }
+        }
         #endif
     }
 
@@ -489,6 +511,8 @@ public final class IOKitLidEventSource: LidEventSourcing {
         #if canImport(AppKit)
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        screenObserver = nil
         #endif
         if notifier != IO_OBJECT_NULL {
             IOObjectRelease(notifier)

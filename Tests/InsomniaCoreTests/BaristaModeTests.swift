@@ -4,6 +4,7 @@
 // by fakes (never real Wi-Fi, lid or sleep), and the configuration keys it adds.
 
 import XCTest
+import AppKit
 @testable import InsomniaCore
 
 // MARK: - Fakes
@@ -139,7 +140,7 @@ final class BaristaDecisionTests: XCTestCase {
     }
 
     func testUnreadableLidDoesNothing() {
-        for event in [BaristaEvent.lidClosed, .lidOpened, .launch, .enabled] {
+        for event in [BaristaEvent.lidClosed, .lidOpened, .launch, .enabled, .configurationChanged] {
             XCTAssertEqual(decide(event, lid: nil), [], "\(event)")
         }
     }
@@ -400,6 +401,56 @@ final class BaristaModeTests: XCTestCase {
         XCTAssertEqual(sleeper.count, 0)
     }
 
+    /// Starts docked with the lid shut (caffeinated), the state both re-evaluation tests begin from.
+    private func startDocked() {
+        config.baristaStayAwakeWithExternalDisplay = true
+        displays.external = true
+        lid.closed = true
+        barista.start()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+    }
+
+    func testTurningSettingOffWhileDockedAppliesClosedPolicy() async {
+        startDocked()
+        config.baristaStayAwakeWithExternalDisplay = false
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(scheduler.powerManager.state, .decaffeinated)
+        XCTAssertEqual(wifi.setCalls, [false])
+        XCTAssertEqual(sleeper.count, 1)
+    }
+
+    func testRemovingMonitorWhileDockedAppliesClosedPolicy() {
+        startDocked()
+        displays.external = false
+        events.fire()
+        XCTAssertEqual(scheduler.powerManager.state, .decaffeinated)
+        XCTAssertEqual(wifi.setCalls, [false])
+        XCTAssertEqual(sleeper.count, 1)
+    }
+
+    func testSettingChangeWithLidOpenChangesNothing() async {
+        barista.start()
+        config.baristaStayAwakeWithExternalDisplay = true
+        config.baristaStayAwakeWithExternalDisplay = false
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+        XCTAssertEqual(wifi.setCalls, [])
+        XCTAssertEqual(sleeper.count, 0)
+    }
+
+    func testReattachingMonitorWhileClosedAndSettingOnResumesCaffeination() {
+        startDocked()
+        displays.external = false
+        events.fire()
+        XCTAssertEqual(scheduler.powerManager.state, .decaffeinated)
+        displays.external = true
+        events.fire()
+        XCTAssertEqual(scheduler.powerManager.state, .caffeinatedIndefinitely)
+        XCTAssertEqual(wifi.setCalls, [false, true])
+    }
+
     func testFailureInvalidatesDedupeSoEitherStateRetries() {
         barista.start()
         // Close with the sleep request failing: Wi-Fi goes off, decaffeinated, sleep throws.
@@ -505,6 +556,7 @@ final class BaristaModeTests: XCTestCase {
         XCTAssertEqual(events.stopCount, 1)
         XCTAssertNil(config.onBaristaEnabled)
         XCTAssertNil(config.onBaristaDisabled)
+        XCTAssertNil(config.onBaristaExternalDisplaySettingChanged)
     }
 }
 
@@ -521,6 +573,19 @@ final class LidEventSourceWakeTests: XCTestCase {
         XCTAssertEqual(count, 1)
         try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertEqual(count, 3)
+    }
+
+    func testScreenParameterChangeSignalsHandlerUntilStopped() async throws {
+        let source = IOKitLidEventSource(wakeRecheckDelays: [])
+        var count = 0
+        source.start { count += 1 }
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(count, 1)
+        source.stop()
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(count, 1)
     }
 
     func testStopCancelsPendingRechecks() async throws {
@@ -561,6 +626,16 @@ final class BaristaConfigurationTests: XCTestCase {
         XCTAssertTrue(second.baristaMode)
         XCTAssertTrue(second.baristaStayAwakeWithExternalDisplay)
         XCTAssertTrue(second.baristaTurnedWifiOff)
+    }
+
+    func testExternalDisplaySettingHookFiresOnlyOnChange() {
+        let config = InsomniaConfiguration(defaults: freshSuite(suite))
+        var fired = 0
+        config.onBaristaExternalDisplaySettingChanged = { fired += 1 }
+        config.baristaStayAwakeWithExternalDisplay = true
+        config.baristaStayAwakeWithExternalDisplay = true
+        config.baristaStayAwakeWithExternalDisplay = false
+        XCTAssertEqual(fired, 2)
     }
 
     func testEnableAndDisableHooksFireOnlyOnFlips() {

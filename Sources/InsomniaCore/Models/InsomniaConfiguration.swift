@@ -156,8 +156,13 @@ public final class InsomniaConfiguration {
         didSet {
             // Persist the updated value to UserDefaults
             defaults.set(baristaStayAwakeWithExternalDisplay, forKey: ConfigKeys.baristaStayAwakeWithExternalDisplay)
+            // With the lid shut the policy outcome depends on this, so Barista must re-evaluate now
+            if baristaStayAwakeWithExternalDisplay != oldValue { onBaristaExternalDisplaySettingChanged?() }
         }
     }
+
+    /// Called whenever `baristaStayAwakeWithExternalDisplay` changes.
+    @ObservationIgnored public var onBaristaExternalDisplaySettingChanged: (() -> Void)?
 
     /// Internal state, not shown in the UI: Barista switched Wi-Fi off and must switch it back on.
     /// Persisted so it survives the Mac sleeping and the app restarting while asleep.
