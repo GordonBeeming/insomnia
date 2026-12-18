@@ -93,6 +93,11 @@ insomnia toggle
 insomnia schedule list
 insomnia schedule add --weekdays mon,tue,wed,thu,fri --start 09:00 --end 17:00
 insomnia schedule remove <uuid>
+
+# Show or set Barista mode (see below)
+insomnia barista
+insomnia barista on
+insomnia barista off
 ```
 
 ## GUI
@@ -106,6 +111,17 @@ The menu bar app provides:
 - **App watching** -- select a running app to caffeinate while it's open
 - **Schedule editor** -- create recurring caffeination windows by weekday and time
 - **Settings** -- icon style, launch at login, display sleep prevention, dock icon visibility
+
+## Barista mode
+
+Barista mode lets the lid decide. With the lid open, Wi-Fi is on and the Mac is caffeinated. Close the lid and Insomnia ends caffeination, turns Wi-Fi off and puts the Mac to sleep. Open it again and Wi-Fi comes back (only if Barista turned it off) and caffeination resumes. The menu bar icon turns green while it's on.
+
+Turn it on in Settings, under Barista, or with `insomnia barista on`. Two settings:
+
+- **Barista mode** switches the whole thing on or off.
+- **Stay awake with an external display** makes a lid close do nothing while a monitor is connected. It's off by default, so closing the lid sleeps the Mac even with a monitor plugged in.
+
+While Barista is on, manual caffeinate, decaffeinate, toggle, timed and app-watching modes are locked, and so are schedule changes. The menu hides those items, the CLI refuses them, and saved schedules pause until you run `insomnia barista off`. `insomnia barista` on its own prints the current state (add `--json` for scripts).
 
 ## Building
 

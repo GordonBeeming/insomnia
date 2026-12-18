@@ -132,6 +132,13 @@ enum CLIOutput {
             }
             print()
 
+        case .barista(let enabled, let stayAwake):
+            // Barista state: on in green, off in red, with the external-display setting beneath
+            print(boldText("Barista mode"))
+            print("  State: \(enabled ? colorize("On", green) : colorize("Off", red))")
+            print("  Stay awake with an external display: \(stayAwake ? "yes" : "no")")
+            print()
+
         case .error(let message):
             // Error messages in red
             printError(message)

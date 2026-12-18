@@ -93,7 +93,12 @@ struct InsomniaApp: App {
     private var menuBarLabel: some View {
         if let viewModel {
             // Show coffee cup when awake, moon when sleeping
-            Image(systemName: viewModel.menuBarImage)
+            if let baristaImage = viewModel.baristaMenuBarImage {
+                // Barista on: pre-coloured image so the icon stays green in the menu bar
+                Image(nsImage: baristaImage)
+            } else {
+                Image(systemName: viewModel.menuBarImage)
+            }
             // Show a down arrow indicator when an update is available
             if appDelegate.updateChecker.isUpdateAvailable {
                 Text("\u{2B07}")

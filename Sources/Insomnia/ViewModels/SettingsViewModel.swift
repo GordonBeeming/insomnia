@@ -58,6 +58,20 @@ final class SettingsViewModel {
         set { configuration.letDisplaySleepWhenLocked = newValue }
     }
 
+    // MARK: - Barista Settings
+
+    /// Whether the lid decides caffeination and Wi-Fi.
+    var baristaMode: Bool {
+        get { configuration.baristaMode }
+        set { configuration.baristaMode = newValue }
+    }
+
+    /// Whether a lid close with an external display attached is ignored.
+    var baristaStayAwakeWithExternalDisplay: Bool {
+        get { configuration.baristaStayAwakeWithExternalDisplay }
+        set { configuration.baristaStayAwakeWithExternalDisplay = newValue }
+    }
+
     // MARK: - Appearance Settings
 
     /// The visual style of the menu bar icon.

@@ -34,6 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Swaps to a system-sleep-only assertion while locked so macOS can sleep the display.
     lazy var lockedDisplayPolicy = LockedDisplayPolicy(powerManager: scheduler.powerManager, configuration: configuration)
 
+    /// Lid-driven caffeination and Wi-Fi. Owns the Barista enable/disable hooks on the configuration.
+    lazy var baristaMode = BaristaMode(scheduler: scheduler, configuration: configuration)
+
     /// The update checker that periodically queries GitHub for new releases.
     let updateChecker = UpdateChecker()
 
@@ -51,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The server binds to the default Unix domain socket path.
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Create and start the IPC server backed by our scheduler
-        let server = IPCServer(scheduler: scheduler)
+        let server = IPCServer(scheduler: scheduler, barista: makeBaristaControl())
         do {
             try server.start()
             ipcServer = server
@@ -79,8 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configuration.onEnforcementEnabled = { [weak self] in
             Task { @MainActor in self?.sleepEnforcer.enforceNow() }
         }
+        // Schedules must not start or end caffeination while the lid owns it
+        scheduler.isScheduleSuspended = { [configuration] in configuration.baristaMode }
         sleepEnforcer.start()
         lockedDisplayPolicy.start()
+        // After the enforcer so a launch with the lid closed sleeps through the same sweep path
+        baristaMode.start()
 
         // Start periodic update checks (hourly, with an initial check on launch)
         updateChecker.startPeriodicChecks()
@@ -96,6 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configuration.onEnforcementEnabled = nil
         sleepEnforcer.stop()
         lockedDisplayPolicy.stop()
+        // Stop the lid observer before cancelAll so quitting isn't treated as a lid event
+        baristaMode.stop()
 
         // Release all power assertions and stop watches
         do {
@@ -113,6 +122,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Private Helpers
+
+    /// Builds the hook the IPC server uses to read and set Barista mode.
+    ///
+    /// The configuration lives on the main actor. The server's dispatch sources run on the
+    /// main queue, so the normal path runs inline (a `sync` hop from the main thread would
+    /// deadlock). From any other thread, `DispatchQueue.main.sync` is safe because nothing
+    /// on the main thread ever waits on that thread.
+    private func makeBaristaControl() -> BaristaControl {
+        BaristaControl(
+            read: { [configuration] in
+                Self.onMain {
+                    (configuration.baristaMode, configuration.baristaStayAwakeWithExternalDisplay)
+                }
+            },
+            setEnabled: { [configuration] enabled in
+                Self.onMain { configuration.baristaMode = enabled }
+            }
+        )
+    }
+
+    /// Runs `work` on the main actor, inline when already on the main thread.
+    private nonisolated static func onMain<T: Sendable>(_ work: @MainActor @Sendable () -> T) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated(work)
+        }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated(work) }
+    }
 
     /// Loads AppIcon.icns and sets it as the application icon.
     private func loadAppIcon() {

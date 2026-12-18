@@ -53,7 +53,11 @@ let package = Package(
             path: "Sources/InsomniaCore",
             linkerSettings: [
                 // IOKit is required for IOPMAssertionCreateWithProperties
-                .linkedFramework("IOKit")
+                .linkedFramework("IOKit"),
+                // CoreWLAN switches Wi-Fi power for Barista mode
+                .linkedFramework("CoreWLAN"),
+                // CoreGraphics reads the display list for the external-display check
+                .linkedFramework("CoreGraphics"),
             ]
         ),
 

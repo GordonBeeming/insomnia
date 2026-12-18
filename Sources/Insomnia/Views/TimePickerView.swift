@@ -60,6 +60,12 @@ struct TimePickerView: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isBaristaActive)
+            }
+            if viewModel.isBaristaActive {
+                Text("Barista mode is on")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(24)

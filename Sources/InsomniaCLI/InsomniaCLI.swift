@@ -36,6 +36,7 @@ struct InsomniaCLI: ParsableCommand {
             CaffeinateWhileCommand.self,
             StatusCommand.self,
             ScheduleCommand.self,
+            BaristaCommand.self,
         ],
         // Running bare `insomnia` without a subcommand shows status
         defaultSubcommand: StatusCommand.self

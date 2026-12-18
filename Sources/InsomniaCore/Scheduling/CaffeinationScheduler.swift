@@ -38,6 +38,11 @@ public final class CaffeinationScheduler {
     /// Used to avoid deactivating user-initiated caffeination when rules change.
     private var isScheduleActivated: Bool = false
 
+    /// Asked at the start of every schedule evaluation; true skips it. The app wires this to Barista mode,
+    /// where the lid owns caffeination and a schedule rule would fight it. Rules stay stored and resume
+    /// at the next evaluation once this returns false.
+    @ObservationIgnored public var isScheduleSuspended: () -> Bool = { false }
+
     // MARK: - Initialization
 
     /// Creates a new caffeination scheduler.
@@ -180,6 +185,8 @@ public final class CaffeinationScheduler {
     /// If no rules are active and the current caffeination was schedule-activated,
     /// caffeination is stopped.
     public func evaluateSchedules() {
+        // Suspended (Barista on): neither start nor end caffeination from rules.
+        guard !isScheduleSuspended() else { return }
         // Find the first active rule (if any)
         let activeRule = scheduleRules.first { $0.isActive() }
 

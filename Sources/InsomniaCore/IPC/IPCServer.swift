@@ -7,6 +7,28 @@
 
 import Foundation
 
+/// Reads and changes Barista mode on behalf of the IPC server.
+///
+/// Barista state lives in the GUI's configuration, which the core library
+/// doesn't own, so the app injects closures instead of the server holding it.
+/// The server calls them on the main queue (its dispatch sources run there),
+/// matching where the configuration is used.
+public struct BaristaControl {
+    /// Returns the current state: whether Barista is on, and the external-display setting.
+    public var read: () -> (enabled: Bool, stayAwakeWithExternalDisplay: Bool)
+    /// Turns Barista mode on or off.
+    public var setEnabled: (Bool) -> Void
+
+    /// Creates a control from its two closures.
+    public init(
+        read: @escaping () -> (enabled: Bool, stayAwakeWithExternalDisplay: Bool),
+        setEnabled: @escaping (Bool) -> Void
+    ) {
+        self.read = read
+        self.setEnabled = setEnabled
+    }
+}
+
 /// Unix domain socket server for the Insomnia IPC protocol.
 ///
 /// The server listens for incoming connections from CLI clients,
@@ -20,6 +42,16 @@ public final class IPCServer {
 
     /// The scheduler that handles incoming commands.
     private let scheduler: CaffeinationScheduler
+
+    /// Barista hook supplied by the GUI; nil when the server runs without the app's configuration.
+    private let barista: BaristaControl?
+
+    /// The error returned for every command that would change caffeination while the lid owns it.
+    static let baristaLockedMessage =
+        "Barista mode is on, so the lid controls caffeination. Run `insomnia barista off` first."
+
+    /// The error returned for Barista commands when no hook was supplied.
+    static let baristaUnavailableMessage = "Barista mode needs Insomnia.app"
 
     /// The file descriptor for the listening socket.
     private var listenFD: Int32 = -1
@@ -51,11 +83,14 @@ public final class IPCServer {
     /// - Parameters:
     ///   - scheduler: The caffeination scheduler to dispatch commands to.
     ///   - socketPath: The Unix domain socket path. Defaults to the standard location.
+    ///   - barista: Hook for reading and setting Barista mode. Without it, Barista commands error.
     public init(
         scheduler: CaffeinationScheduler,
-        socketPath: String = IPCServer.defaultSocketPath
+        socketPath: String = IPCServer.defaultSocketPath,
+        barista: BaristaControl? = nil
     ) {
         self.scheduler = scheduler
+        self.barista = barista
         self.socketPath = socketPath
     }
 
@@ -164,6 +199,12 @@ public final class IPCServer {
     /// - Parameter command: The decoded IPC command to handle.
     /// - Returns: The response to send back to the client.
     public func handle(_ command: IPCCommand) -> IPCResponse {
+        // While Barista is on the lid owns caffeination, so refuse anything that would change it.
+        // The check lives here rather than in the CLI so it holds for any caller of the socket.
+        if command.changesCaffeination, barista?.read().enabled == true {
+            return .error(message: Self.baristaLockedMessage)
+        }
+
         switch command {
         case .caffeinate:
             // Start indefinite caffeination
@@ -239,6 +280,21 @@ public final class IPCServer {
         case .listSchedules:
             // Return all schedule rules
             return .scheduleList(scheduler.scheduleRules)
+
+        case .baristaStatus:
+            guard let barista else { return .error(message: Self.baristaUnavailableMessage) }
+            let current = barista.read()
+            return .barista(enabled: current.enabled, stayAwakeWithExternalDisplay: current.stayAwakeWithExternalDisplay)
+
+        case .setBarista(let enabled):
+            guard let barista else { return .error(message: Self.baristaUnavailableMessage) }
+            // Setting the current value again is a successful no-op, so a retry never errors
+            // and never re-fires the enable/disable side effects.
+            if barista.read().enabled != enabled {
+                barista.setEnabled(enabled)
+            }
+            let current = barista.read()
+            return .barista(enabled: current.enabled, stayAwakeWithExternalDisplay: current.stayAwakeWithExternalDisplay)
         }
     }
 
@@ -349,6 +405,23 @@ public final class IPCServer {
         }) {
             let source = clientSources.remove(at: index)
             source.cancel()
+        }
+    }
+}
+
+// MARK: - Barista Lock
+
+extension IPCCommand {
+    /// Whether the command starts, stops or reschedules caffeination, and so is refused while Barista is on.
+    ///
+    /// Listed explicitly (no `default`) so a new command forces a decision here.
+    var changesCaffeination: Bool {
+        switch self {
+        case .caffeinate, .decaffeinate, .toggle, .caffeinateFor, .caffeinateUntil,
+             .caffeinateWhile, .addSchedule, .removeSchedule:
+            return true
+        case .status, .listSchedules, .setBarista, .baristaStatus:
+            return false
         }
     }
 }

@@ -31,6 +31,10 @@ public enum IPCCommand: Codable, Equatable, Sendable {
     case removeSchedule(id: UUID)
     /// List all configured schedule rules.
     case listSchedules
+    /// Turn Barista mode (lid-driven caffeination) on or off.
+    case setBarista(enabled: Bool)
+    /// Query whether Barista mode is on.
+    case baristaStatus
 }
 
 /// Responses sent from the GUI back to the CLI via IPC.
@@ -44,6 +48,8 @@ public enum IPCResponse: Codable, Equatable, Sendable {
     case status(PowerState, schedules: [ScheduleRule])
     /// List of all configured schedule rules.
     case scheduleList([ScheduleRule])
+    /// Barista mode state: whether it is on and whether an external display keeps the Mac awake on lid close.
+    case barista(enabled: Bool, stayAwakeWithExternalDisplay: Bool)
     /// An error occurred — includes a human-readable error message.
     case error(message: String)
 }
